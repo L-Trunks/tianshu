@@ -379,7 +379,7 @@ function digits(){
   document.querySelectorAll('#digits span').forEach((n,i)=>{n.classList.toggle('filled',i<input.value.length);n.classList.toggle('cursor',i===input.value.length)});
 }
 function lock(){
-  deleteDialog.close();deleteTarget=null;canDelete=false;listStamp='';
+  deleteDialog.close();deleteTarget=null;canDelete=false;listStamp='';commandsEnabled=false;commandCatalog.clear();
   clearStudio();
   relayEpoch++;relayStamp='';transferQueue.length=0;$('relayList').replaceChildren();$('relayText').value='';$('toHost').checked=false;
   closeThread();$('drawer').close();show('app',false);show('lock');items=[];
@@ -398,6 +398,8 @@ async function monitor(){
   const s=await api('status');const g=s.gpu;
 
   const capabilities=s.capabilities||[];
+  const available=capabilities.includes('commands');
+  if(commandsEnabled!==available){commandsEnabled=available;if(!available)closeCommands(true);if(current)dock()}
   updateEngines(Array.isArray(s.engines)?s.engines:[]);
   mediaEnabled=capabilities.includes('media');
   canDelete=capabilities.includes('session-delete');readerDelete();
@@ -432,6 +434,7 @@ const jobSid=j=>j?.session||j?.resume||'';
 const identity=(engine,sid)=>`${engine}:${sid}`;
 const sameSession=(x,j)=>x.engine===j.engine && !!x.sid && x.sid===jobSid(j) && !(j.fork&&!j.session);
 function closeThread(){
+  closeCommands(true);$('dock').style.removeProperty('--keyboard-gap');
   cancelVoice();voiceStatus('reply','');$('lightbox').close();
   version++;pageSeq++;syncSeq++;checking++;listSeq++;
   clearTimeout(indexTimer);stream?.close();stream=null;cursor='';job=null;current=null;
@@ -448,7 +451,7 @@ function groupJobs(jobs,sessions){
   const groups=new Map();
   for(const j of [...jobs].sort((a,b)=>b.started-a.started)){
     const key=identity(j.engine,jobSid(j)||j.id);
-    if(!groups.has(key))groups.set(key,{...j,title:index.get(key)?.title||j.title,rounds:0});
+    if(!groups.has(key))groups.set(key,{...j,title:j.displayTitle||index.get(key)?.title||j.title,rounds:0});
     groups.get(key).rounds+=1+(j.injected||0);
   }
   return [...groups.values()];
@@ -776,6 +779,7 @@ function renderHistory(){
     }
     fragment.append(t.node);
   }
+  for(const card of $('thread').querySelectorAll(':scope > .command-card'))fragment.append(card);
   if(!fragment.childElementCount)fragment.append(el('p','step',before?'本段只有系统事件，请加载更早记录':'暂无对话'));
   $('thread').replaceChildren(fragment);
 }
@@ -823,7 +827,7 @@ async function openSaved(saved,sessions,jobs){
   const session=sessions.find(v=>v.engine===eng&&(sid?v.sid===sid:v.key===saved.key));
   if(j?.sessionArchived)return home('sessions');
   if(!session&&!j)return home(tab);
-  view(session||{engine:eng,sid,title:j.title,cwd:j.cwd,workdir:j.cwd});
+  view(session||{engine:eng,sid,title:j.displayTitle||j.title,cwd:j.cwd,workdir:j.cwd,commandSettings:j.commandSettings});
   remember(j?.id);await restoreTurns(jobs,j);
 }
 async function restoreTurns(jobs,selected){
@@ -831,7 +835,7 @@ async function restoreTurns(jobs,selected){
   const related=jobs.filter(j=>sameSession(current,j)||j.id===selected?.id).sort((a,b)=>a.started-b.started);
   const running=related.find(active),latest=running||related.at(-1);
   job=latest||null;
-  if(engine==='codex'&&job?.sandbox==='read-only')$('sandbox').value='read-only';
+  if(engine==='codex'&&job?.sandbox==='read-only'&&!current.commandSettings?.sandbox)$('sandbox').value='read-only';
   dock();remember();
   if(historyKey)await page();if(rev!==version)return;
   // The index can lag a new session. Replay its completed turns in order, never in place of history.
@@ -950,12 +954,17 @@ async function sendDuring(text){
   finally{$('midMode').disabled=false;busy(false)}
 }
 
+function resumableEngine(){return catalog.some(c=>c.id===current?.engine&&c.can_resume&&c.can_dispatch)}
+function canReply(){return !!current?.sid&&resumableEngine()&&current.resumable!==false}
+function localOnly(){return commandsEnabled&&!!current&&((active(job)||stream)?!resumableEngine():!canReply())}
 function dock(){
   const x=current;if(!x)return;
   readerDelete();show('desktop',!!desktopCommand(x));
-  const resumable=catalog.some(c=>c.id===x.engine&&c.can_resume&&c.can_dispatch);
-  const running=active(job)||!!stream,can=!!x.sid&&resumable&&x.resumable!==false;
-  show('midMode',resumable);show('running',running);show('composer',running?resumable:can);show('readonly',!running&&!can);show('settings',!running&&can);
+  const running=active(job)||!!stream,can=canReply();
+  show('midMode',resumableEngine());show('running',running);
+  show('composer',running&&resumableEngine()||can||localOnly()&&!!(x.key||job));
+  show('readonly',!running&&!can);show('settings',!running&&can);
+  $('composer').classList.toggle('command-only',localOnly());
   $('readonly').textContent=x.resumeBlocked||(!x.sid||x.resumable===false?'此记录没有可续接的会话 ID':'当前主机未启用此引擎派单，仅可阅读');
   if(!running&&!can&&x.engine==='dsh'&&x.parentSession){
     $('readonly').append(button('打开主会话',async()=>{
@@ -969,10 +978,13 @@ function dock(){
     if(midTarget!==job?.id){midTarget=job?.id;midMode=midModes()[0];midRequest=null}
     updateMode();
   }else{
-    midTarget='';$('reply').placeholder='继续对话…';$('sendHint').textContent='点发送即确认本次路由、权限与费用';
+    midTarget='';$('reply').placeholder=localOnly()?'输入 / 使用本地命令':commandsEnabled?'继续对话，或输入 / …':'继续对话…';$('sendHint').textContent='点发送即确认本次路由、权限与费用';
   }
   $('strategy').textContent=x.occupied?'桌面占用 · 自动分叉':x.unknown?'状态未知 · 发送前重查':engine==='antigravity'?'Antigravity 续接':engine==='dsh'?'DSH · 工作区可写':engine==='codex'?`Codex · ${$('sandbox').value==='read-only'?'只读':'工作区可写'}`:$('fork').checked?'分叉续接':'原位续接';
+  const chosen=engine==='claude'?[$('model').value,$('effort').value]:engine==='antigravity'?[$('mode').value,$('effort').value]:[];
+  $('strategy').textContent=[...chosen,$('strategy').textContent].filter(Boolean).join(' · ');
   $('project').textContent=baseName($('cwd').value);$('progress').textContent=labels[job?.status]||'正在执行';
+  grow();
 }
 function addTurn(j,prompt,local){
   const prior=local?historyRows.filter(r=>matchesPrompt(r,j,prompt)).length:0;
@@ -1008,7 +1020,7 @@ function scheduleIndex(delay=1800){
 }
 async function syncThread(){
   if(!current)return;
-  const rev=version,seq=++syncSeq;
+  const rev=version,seq=++syncSeq,previousTitle=current.title;
   const [data,jobs]=await Promise.all([api('sessions'),api('jobs')]);
   if(seq!==syncSeq||rev!==version)return;
   const known=job&&jobs.find(j=>j.id===job.id);
@@ -1017,6 +1029,7 @@ async function syncThread(){
   const session=data.items.find(x=>historyKey?x.key===historyKey:x.engine===current.engine&&x.sid===current.sid);
   if(session){
     const attached=!historyKey;
+    if(current.title!==previousTitle)session.title=current.title;
     current={...current,...session};historyKey=session.key;
     $('subject').textContent=current.title||'未命名会话';
     if(attached&&!$('drawer').open&&current.workdir)$('cwd').value=current.workdir;
@@ -1221,8 +1234,77 @@ for(const id of ['reply','prompt','studioText']){
 }
 $('prompt').addEventListener('input',()=>{const n=$('prompt');n.style.height='auto';n.style.height=n.scrollHeight+'px'});
 window.addEventListener('pagehide',()=>cancelVoice());
-function grow(){const n=$('reply');show('sendHint',!!n.value.trim());n.style.height='auto';n.style.height=n.scrollHeight+'px';$('go').disabled=!n.value.trim()||sending||!!voice}
-$('reply').oninput=()=>{pending='';grow()};$('expand').onclick=()=>{show('quick',$('quick').hidden);if(nearBottom())requestAnimationFrame(bottom)};
+const reply=$('reply'),commandMenu=$('commandMenu'),commandCatalog=new Map();
+let commandsEnabled=false,commandSeq=0,commandIndex=0,closeTimer;
+function closeCommands(now=false){
+  commandSeq++;reply.removeAttribute('aria-activedescendant');
+  const finish=()=>{show('commandMenu',false);commandMenu.classList.remove('leaving');commandMenu.replaceChildren()};
+  clearTimeout(closeTimer);
+  if(now||commandMenu.hidden||reduced.matches)return finish();
+  commandMenu.classList.add('leaving');closeTimer=setTimeout(finish,130);
+}
+function commandViewport(){
+  const v=window.visualViewport;if(!v||!commandsEnabled)return;
+  const gap=document.activeElement===reply&&v.scale===1?Math.max(0,innerHeight-v.height-v.offsetTop):0;
+  $('dock').style.setProperty('--keyboard-gap',gap+'px');$('dock').style.setProperty('--visible-height',v.height+'px');
+}
+for(const name of ['resize','scroll'])window.visualViewport?.addEventListener(name,commandViewport);
+reply.addEventListener('focus',commandViewport);
+reply.addEventListener('blur',()=>requestAnimationFrame(()=>{commandViewport();if(!commandMenu.contains(document.activeElement)&&document.activeElement!==reply)closeCommands()}));
+function selectCommand(i){
+  const nodes=commandMenu.children;if(!nodes.length)return;
+  nodes[commandIndex]?.setAttribute('aria-selected','false');commandIndex=(i+nodes.length)%nodes.length;
+  const row=nodes[commandIndex];row.setAttribute('aria-selected','true');reply.setAttribute('aria-activedescendant',row.id);
+  if(row.offsetTop<commandMenu.scrollTop)commandMenu.scrollTop=row.offsetTop-5;
+  else if(row.offsetTop+row.offsetHeight>commandMenu.scrollTop+commandMenu.clientHeight)commandMenu.scrollTop=row.offsetTop+row.offsetHeight-commandMenu.clientHeight+5;
+}
+function rankCommand(name,q){
+  if(name===q)return 0;if(name.startsWith(q))return 1;if(name.includes(q))return 2;
+  let i=0;for(const c of name)if(c===q[i])i++;return i===q.length?3:4;
+}
+async function suggestCommands(){
+  const text=reply.value;
+  if(!commandsEnabled||sending||!current||!/^\/[^\s/]*$/u.test(text))return closeCommands(true);
+  const seq=++commandSeq,k=current.engine;
+  let cached=commandCatalog.get(k);
+  if(!cached||Date.now()>=cached.until){
+    cached={data:api('commands?engine='+encodeURIComponent(k)),until:Date.now()+60000};
+    commandCatalog.set(k,cached);
+  }
+  let commands;
+  try{({commands}=await cached.data)}catch{commandCatalog.delete(k);if(seq===commandSeq){closeCommands();toast('命令列表暂不可用，请重试')}return}
+  if(seq!==commandSeq||reply.value!==text||current?.engine!==k)return;
+  const q=text.slice(1).toLowerCase(),labels={local:'本地',terminal:'终端',skill:'技能',cli:'CLI'};
+  const hits=commands.filter(c=>!localOnly()||c.kind==='local').map(c=>[rankCommand(c.name.toLowerCase(),q),c]).filter(([i])=>i<4).sort(([a],[b])=>a-b);
+  if(!hits.length)return closeCommands();
+  const opening=commandMenu.hidden||commandMenu.classList.contains('leaving');clearTimeout(closeTimer);commandMenu.classList.remove('leaving');
+  const nodes=hits.map(([,c],i)=>{
+    const row=button('',()=>{
+      reply.value='/'+c.name+(c.args?' ':'');pending='';closeCommands(true);grow();reply.focus({preventScroll:true});reply.setSelectionRange(reply.value.length,reply.value.length);
+    });
+    row.dataset.command=c.name;row.id='command-'+i;row.tabIndex=-1;row.setAttribute('role','option');row.setAttribute('aria-selected','false');
+    row.append(el('strong','','/'+c.name),el('span','',c.description),el('small','',labels[c.kind]||'CLI'));
+    row.title=['/'+c.name,c.args,c.description].filter(Boolean).join(' ');return row;
+  });
+  commandMenu.replaceChildren(...nodes);show('commandMenu');commandMenu.scrollTop=0;selectCommand(0);if(opening)enter(commandMenu);
+}
+commandMenu.onmousedown=e=>e.preventDefault();
+document.addEventListener('pointerdown',e=>{if(!commandMenu.hidden&&!commandMenu.contains(e.target)&&e.target!==reply)closeCommands()});
+reply.onkeydown=e=>{
+  if(e.isComposing||e.keyCode===229||e.shiftKey||e.ctrlKey||e.metaKey||e.altKey||commandMenu.hidden||commandMenu.classList.contains('leaving'))return;
+  if(!['ArrowUp','ArrowDown','Escape','Enter','Tab'].includes(e.key))return;
+  e.preventDefault();
+  if(e.key==='Escape')closeCommands();
+  else if(e.key==='Enter'||e.key==='Tab')commandMenu.children[commandIndex]?.click();
+  else selectCommand(commandIndex+(e.key==='ArrowUp'?-1:1));
+};
+function grow(){
+  const text=reply.value.trim(),slash=commandsEnabled&&text.startsWith('/');
+  show('sendHint',!!text);reply.style.height='auto';reply.style.height=reply.scrollHeight+'px';
+  $('go').disabled=!text||sending||!!voice||(localOnly()&&!slash);
+  $('sendHint').textContent=localOnly()?'只读会话 · 仅可使用本地命令':slash?'本地命令不计费，CLI 与技能按原路由执行':(active(job)||stream)&&midMode==='interrupt'?'发送即停止当前任务，并确认改派与费用':'点发送即确认本次路由、权限与费用';
+}
+$('reply').oninput=()=>{pending='';grow();suggestCommands()};$('expand').onclick=()=>{show('quick',$('quick').hidden);if(nearBottom())requestAnimationFrame(bottom)};
 for(const [target,id] of [['quick','reply'],['shortcuts','prompt']])for(const p of phrases)$(target).append(button(p,()=>{
   $(id).value+=($(id).value?'\n':'')+p;$(id).dispatchEvent(new Event('input',{bubbles:true}));$(id).focus();if(id==='reply')show('quick',false);
 }));
@@ -1230,11 +1312,20 @@ function pickEngine(k){
   engine=k;for(const b of $('runners').children)b.setAttribute('aria-pressed',String(b.dataset.engine===k));
   show('modelField',k==='claude');show('nameField',k==='claude'&&!current);show('modeField',k==='antigravity');show('sandboxField',k==='codex');show('effortField',['claude','antigravity'].includes(k));show('split',!!current&&k==='claude');
   show('dshMode',k==='dsh');
+  const effort=$('effort'),previous=effort.value;
+  const levels=k==='antigravity'?['none','low','medium','high','xhigh','max']:['low','medium','high'];
+  effort.replaceChildren(new Option('继承默认',''),...levels.map(level=>new Option(level,level)));
+  if(levels.includes(previous))effort.value=previous;
 }
 function configure(x){
   $('send').reset();pickEngine(x?.engine||runners[0]);$('cwd').value=x?.workdir||x?.cwd||projects[0]||'';$('fork').checked=$('fork').disabled=!!x?.occupied;
   if(x?.model)$('model').value=x.model;if(x?.effort)$('effort').value=x.effort;if(x?.mode)$('mode').value=x.mode;
   $('sandbox').value=x?.sandbox==='read-only'?'read-only':'workspace-write';
+  applyCommandSettings(x?.commandSettings);
+}
+function applyCommandSettings(settings={}){
+  for(const id of ['model','effort','mode','sandbox','cwd'])if(typeof settings[id]==='string')$(id).value=settings[id];
+  if(typeof settings.fork==='boolean')$('fork').checked=$('fork').disabled||settings.fork;
 }
 function fields(){
   const d={engine,cwd:$('cwd').value.trim()};if(current?.key)d.source=current.key;else if(current&&job?.id)d.parent=job.id;
@@ -1307,8 +1398,56 @@ async function dispatch(text){
 }
 $('new').onclick=run(()=>openSheet('new'));
 $('settings').onclick=run(()=>openSheet('edit'));
+function commandCard(text,message,download){
+  const card=el('article','command-card');card.setAttribute('role','status');
+  card.append(el('strong','','⌘  '+text.split(/\s/,1)[0].slice(0,70)),el('p','',message));
+  if(download&&download.startsWith('/api/relay/file?')){
+    const link=el('a','','下载 Markdown');link.href=download;link.download='';link.prepend(icon('download'));card.append(link);
+  }
+  const cards=$('thread').querySelectorAll(':scope > .command-card');if(cards.length>=20)cards[0].remove();
+  $('thread').append(card);enter(card);requestAnimationFrame(bottom);
+}
+async function handleCommand(text){
+  closeCommands(true);
+  const rev=version,k=current.engine,{name,source,parent,engine:ignored,...settings}=fields();
+  busy(true);let result;
+  try{result=await api('command',{text,key:current.key||'',jobId:job?.id||'',engine:k,settings})}
+  catch(e){if(rev===version)commandCard(text,e.message);return true}
+  finally{busy(false)}
+  if(rev!==version)return true;
+  if(result.kind==='passthrough'){
+    if(!localOnly())return false;
+    commandCard(text,'此会话仅支持本地命令，未发送到引擎。');return true;
+  }
+  if(result.kind!=='local'&&result.kind!=='blocked')throw Error('未确认命令处理结果，未发送到引擎');
+  reply.value='';pending='';midRequest=null;plan=null;voiceStatus('reply','');show('quick',false);grow();
+  commandCard(text,result.message||'命令已处理',result.download);
+  if(result.kind==='blocked')return true;
+  switch(result.action){
+    case 'rename':
+      current.title=result.title;$('subject').textContent=result.title;
+      for(const item of items)if(item.engine===k&&item.sid===current.sid)item.title=result.title;
+      break;
+    case 'settings':
+      current.commandSettings={...current.commandSettings,...result.settings};applyCommandSettings(result.settings);dock();break;
+    case 'theme':
+      if(result.theme==='toggle')$('theme').click();else{localStorage.theme=result.theme;theme()}break;
+    case 'new':
+      if(!runners.includes(k)){toast('本机未启用该引擎派单');break}
+      await home('sessions');if(current)break;
+      await openSheet('new');pickEngine(k);$('prompt').focus();break;
+    case 'resume':
+      filter='';$('search').value='';await home('sessions');if(!current)$('search').focus();break;
+    case 'delete':
+      readerDelete();if(!$('readerDelete').hidden)$('readerDelete').click();else toast('会话尚未建立索引，暂时不能归档');break;
+    case 'stop':if(!stream)await syncThread();break;
+  }
+  return true;
+}
 $('go').onclick=run(async()=>{
   const text=$('reply').value.trim();if(!text||sending||!current||voice)return;
+  if(commandsEnabled&&text.startsWith('/')&&await handleCommand(text))return;
+  if(localOnly())return;
   if(active(job)||stream)return sendDuring(text);
   const rev=version;busy(true);
   try{

@@ -20,6 +20,7 @@ Design for the owner's machine, not the machine that produced this skill. A brow
 Read [architecture.md](references/architecture.md) before writing endpoints. Prefer a new project directory. If adapting existing code, inspect it first; keep its source and credentials out of demo fixtures.
 
 - Ship configuration, a locked page, host/origin checks, and a read-only paged history viewer first. Show only discovered engines. An empty machine is a valid state.
+- Make `/` autocomplete engine-aware. Handle local commands without inference, pass CLI commands and skills through normal preflight, and block terminal-only commands before dispatch.
 - Add explicit task preflight, dispatch, SSE replay, cancellation and safe resume. Keep the CLI's approval and sandbox controls. Expose only actions the adapter can perform.
 - Add confined media, text/file relay and recoverable archives. Test refusals before happy paths. Add offline transcription, optional text polishing and device-specific controls last.
 - Exercise the real browser on a narrow phone and desktop. Use a synthetic home, workspace and data directory; retain failed cases outside the repo. Never send a real paid request as a test.

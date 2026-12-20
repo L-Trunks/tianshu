@@ -121,7 +121,7 @@ MARKUP = re.compile(
     re.I,
 )
 CONTINUED = "this session is being continued from a previous conversation"
-SLASH = re.compile(r"^/(?:clear|model|compact|help|status|cost)(?:\s+[^\n]*)?$", re.I)
+SLASH = re.compile(r"^/[a-z][a-z0-9_.:-]{0,95}(?:[ \t]+[^\n]*)?$", re.I)
 
 
 def structured(s, role="user"):
@@ -675,6 +675,20 @@ class Library:
         self.archived = set()
         if archive_log is not None:
             archive_log = Path(archive_log).absolute()
+        data_dir = archive_log.parent if archive_log else self.home / ".tianshu"
+        self.title_file = data_dir / "titles.json"
+        self.overrides = {}
+        if os.path.lexists(self.title_file):
+            try:
+                values = read_json(self.title_file)
+                if not isinstance(values, dict) or any(
+                    not isinstance(v, str) or not v.isprintable() or not 0 < len(v) <= 80
+                    for v in values.values()
+                ):
+                    raise ValueError
+                self.overrides = values
+            except (OSError, ValueError, RecursionError):
+                self.overrides = None
         if archive_log and safe_file(Path(archive_log.anchor), archive_log):
             with open_log(archive_log) as stream:
                 for line in stream:
@@ -737,6 +751,10 @@ class Library:
                 if isinstance(sid, str) and safe_file(self.home, path):
                     yield engine, path, sid, {}
 
+    def publish(self, key, row):
+        override = (self.overrides or {}).get(f"{row['engine']}:{row['sid']}")
+        self.data[key] = {**row, "title": override} if override else row
+
     def forget(self, key):
         path = self.paths.get(key)
         if path and path.suffix == ".zstd":
@@ -791,10 +809,10 @@ class Library:
                         if meta.get("tokens") and meta.get("seq") == x.get("seq"):
                             tokens = meta["tokens"]
                         x = {**x, "cwd": cwd if isinstance(cwd, str) else "", "tokens": tokens}
-                    self.data[key] = {**x, "title": explicit or generated or indexed or first}
+                    self.publish(key, {**x, "title": explicit or generated or indexed or first})
                     self.archived.discard(session_ref(e, x["sid"]))
                 else:
-                    self.data[key] = dict(
+                    row = dict(
                         key=key,
                         sid=sid,
                         engine=e,
@@ -805,6 +823,7 @@ class Library:
                         tokens=0,
                         indexOnly=True,
                     )
+                    self.publish(key, row)
             except (OSError, ValueError, TypeError, AttributeError, RecursionError):
                 self.errors += 1
                 if f and f.suffix == ".zstd":
@@ -919,14 +938,14 @@ class Library:
                         "total_tokens"
                     ) or x["tokens"]
                 if pos - checkpoint > 8 * MB and not compressed:
-                    self.data[key] = {**x, "indexing": True}
+                    self.publish(key, {**x, "indexing": True})
                     checkpoint = pos
                     time.sleep(0)
         x.pop("indexing", None)
         if e == "dsh":
             x["logCwd"] = x["cwd"]
         self.paths[key] = f
-        self.data[key] = x
+        self.publish(key, x)
         self.titles[key] = (explicit, generated, first)
         self.cache[key] = (mark, pos if pos == st.st_size else 0, seen)
 

@@ -8,6 +8,7 @@ from markdown_it import MarkdownIt
 import psutil
 
 import config
+import commands
 import jobs
 import history
 import media
@@ -99,6 +100,7 @@ class App:
         self.studio = polish.Studio(base, settings.trash_dir, (self.auth["token"], self.auth["sign"]))
         self.speech_ready = False
         self.queue = jobs.Queue(base, self.lib)
+        self.commands = commands.Commands(self)
         self.agents = None
         self.agy = {}
         self.stats = {}
@@ -163,6 +165,7 @@ class App:
                 {
                     **x,
                     "workdir": jobs.default_dir(x["cwd"]),
+                    "commandSettings": self.commands.options.get(f"{x['engine']}:{x['sid']}", {}),
                     "resumable": not x.get("indexOnly")
                     and not x.get("resumeBlocked")
                     and (x["engine"] != "dsh" or bool(history.DSH_ID.fullmatch(x["sid"]))),
@@ -253,7 +256,7 @@ class Handler(BaseHTTPRequestHandler):
     def error(self, code, msg):
         self.reply({"error": msg}, code)
         # Windows may reset the socket if a rejected POST's body arrives after close.
-        if code in (401, 403) and self.command == "POST" and self.path == "/api/sessions/delete":
+        if code in (401, 403) and self.command == "POST" and self.path in ("/api/sessions/delete", "/api/command"):
             size = self.headers.get("Content-Length", "")
             if re.fullmatch("[0-9]{1,4}", size) and 0 < int(size) <= 1024:
                 self.connection.settimeout(0.2)
@@ -326,11 +329,28 @@ class Handler(BaseHTTPRequestHandler):
         if secure:
             peer = self.headers.get("X-Forwarded-For", peer).split(",")[-1].strip()[:64]
         is_relay = path == "/api/relay" or path.startswith("/api/relay/")
-        if is_relay or path in DICTATION or path in ("/api/media", "/api/sessions/delete"):
+        command_route = path in ("/api/commands", "/api/command")
+        if is_relay or command_route or path in DICTATION or path in ("/api/media", "/api/sessions/delete"):
             if not local and not app.valid(self.headers.get("Cookie", ""), host):
                 return self.error(401, "请先解锁")
             if not local and self.headers.get("Sec-Fetch-Site") != "same-origin":
                 return self.error(403, "须通过同源页面访问")
+            if command_route:
+                if path == "/api/commands" and not post:
+                    if set(q) - {"engine"} or len(q.get("engine", ["claude"])) != 1:
+                        raise ValueError("请指定一个引擎")
+                    engine = q.get("engine", ["claude"])[0]
+                    return self.reply({"commands": commands.catalog(app.lib.home, engine)})
+                if path == "/api/command" and post:
+                    if url.query:
+                        raise ValueError("请在 JSON 正文中提交命令")
+                    data = self.read_json_body()
+                    try:
+                        result = app.commands.execute(data)
+                    except OSError:
+                        return self.error(503, "本机文件暂不可用，命令未完成")
+                    return self.reply(result)
+                return self.error(405, "不支持此请求方式")
             if path == "/api/sessions/delete":
                 if not post:
                     return self.error(405, "请使用 POST")
@@ -361,16 +381,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.headers_for(200, ASSETS[asset], len(data))
                 return self.wfile.write(data)
         else:
-            length = int(self.headers.get("Content-Length", "0"))
-            if (
-                not 0 < length <= 150000
-                or self.headers.get_content_type() != "application/json"
-                or self.headers.get("Transfer-Encoding")
-            ):
-                return self.error(400, "请用 JSON 提交")
-            d = json.loads(self.rfile.read(length))
-            if not isinstance(d, dict):
-                return self.error(400, "格式不正确")
+            d = self.read_json_body()
             suffix = "; Path=/; HttpOnly; SameSite=Lax" + ("; Secure" if secure else "")
             if path == "/api/login":
                 code = app.verify(d.get("code"))
@@ -383,6 +394,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(401, "请先解锁")
         tasks = app.queue.tasks.copy()
         if post:
+            if path in ("/api/jobs", "/api/jobs/message"):
+                commands.guard_dispatch(d.get("prompt" if path == "/api/jobs" else "text"))
             if path in ("/api/jobs/message", "/api/jobs/cancel-queued"):
                 if self.headers.get("Sec-Fetch-Site") != "same-origin":
                     return self.error(403, "须通过同源页面发送")
@@ -437,6 +450,7 @@ class Handler(BaseHTTPRequestHandler):
                             "relay",
                             "polish",
                             "session-delete",
+                            "commands",
                         ],
                         "memory_warn": stats.get("ram", 0) >= 90,
                         "running": app.queue.running(),
@@ -450,7 +464,12 @@ class Handler(BaseHTTPRequestHandler):
                 rows = app.queue.snapshot()
                 for row in rows:
                     sid = row.get("session") or (not row.get("fork") and row.get("resume"))
-                    if sid and history.session_ref(row["engine"], sid) in app.lib.archived:
+                    if not sid:
+                        continue
+                    ref = f"{row['engine']}:{sid}"
+                    row["displayTitle"] = (app.lib.overrides or {}).get(ref)
+                    row["commandSettings"] = app.commands.options.get(ref, {})
+                    if history.session_ref(row["engine"], sid) in app.lib.archived:
                         row["sessionArchived"] = True
                 return self.reply(sorted(rows, key=lambda v: -v["started"]))
             if path == "/api/events":
@@ -478,6 +497,23 @@ class Handler(BaseHTTPRequestHandler):
                         }
                     )
         self.error(404, "没有此入口")
+
+    def read_json_body(self):
+        length = self.headers.get("Content-Length", "")
+        if (
+            not re.fullmatch(r"[0-9]{1,6}", length)
+            or not 0 < int(length) <= 150000
+            or self.headers.get_content_type() != "application/json"
+        ):
+            raise ValueError("请用 JSON 提交")
+        try:
+            data = json.loads(self.rfile.read(int(length)))
+            if not isinstance(data, dict):
+                raise ValueError
+            json.dumps(data, ensure_ascii=False).encode("utf8")
+        except (ValueError, RecursionError):
+            raise ValueError("请求格式不正确") from None
+        return data
 
     def delete_session(self, query):
         lengths = self.headers.get_all("Content-Length", [])

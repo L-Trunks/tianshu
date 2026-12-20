@@ -269,3 +269,21 @@ nav:has(#studio:not([hidden])){max-width:640px}
   .entry .who{font-size:14px}.entry .meta,.entry time{font-size:13px}
   nav{max-width:640px}nav button{border-radius:13px}
 }
+
+#commandMenu{position:absolute;bottom:calc(100% + 6px);left:max(var(--gutter),env(safe-area-inset-left));right:max(var(--gutter),env(safe-area-inset-right));z-index:2;max-height:min(324px,44dvh,max(48px,calc(var(--visible-height,100dvh) - var(--dock,150px) - 68px)));padding:5px;background:var(--card);border:1px solid var(--focus);border-radius:20px;box-shadow:0 12px 48px #0003;overflow:auto;overscroll-behavior:contain;scroll-padding-block:5px}
+#commandMenu button{display:grid;grid-template-columns:minmax(80px,36%) 1fr auto;width:100%;gap:8px;min-height:46px;text-align:left;padding:5px 10px}
+#commandMenu button[aria-selected=true]{background:var(--control);color:var(--heading)}
+#commandMenu strong,#commandMenu span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+#commandMenu strong,.command-card strong{font:600 14px/1.5 Consolas,'SFMono-Regular',monospace}
+#commandMenu span{font-size:13px;color:var(--fg)}#commandMenu small{font-size:12px;color:var(--sub)}
+#commandMenu:empty{display:none}#commandMenu.leaving{pointer-events:none;animation:commandClose .12s ease-in forwards}
+@keyframes commandClose{to{opacity:0;transform:translateY(5px)}}
+#strategy{overflow:hidden;text-overflow:ellipsis;max-width:76%}
+#dock{bottom:var(--keyboard-gap,0px)}
+.command-only #expand,.command-only #replyMic,.command-only #quick{display:none}
+.command-only #reply{padding-left:12px}
+.command-card{padding:12px 15px;margin-block:14px;border:1px solid var(--edge);border-radius:17px;background:var(--card);box-shadow:var(--shadow);font-size:14px;line-height:1.65}
+.command-card strong{display:block;margin-bottom:6px;color:var(--sub)}
+.command-card p{white-space:pre-wrap;max-height:38dvh;overflow:auto;overflow-wrap:anywhere}
+.command-card a{display:inline-flex;align-items:center;color:var(--heading);gap:6px;min-height:44px;margin-bottom:-6px;text-underline-offset:4px}
+@media(min-width:700px){#commandMenu button{grid-template-columns:185px 1fr auto;padding-inline:14px}}

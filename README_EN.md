@@ -23,6 +23,7 @@ Run agents on your computer. Pick up the conversation on your phone.
 | From any device | What you can do |
 | --- | --- |
 | Conversations | Search projects, page through history and resume sessions |
+| Slash commands | Type `/` to autocomplete, rename a session, check status, switch models or invoke CLI skills |
 | Tasks | Review permissions and costs, follow SSE output and replay after reconnecting |
 | Media | Open a lightbox, seek through video and download on demand |
 | Speech | Transcribe offline, add vocabulary and compare edits with the original |

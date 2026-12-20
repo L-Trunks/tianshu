@@ -65,7 +65,7 @@ class Configuration(Sandbox):
                 self.assertEqual(load(["--domain", "auto"]).domain, "node.example.org")
 
 
-class Server(Sandbox):
+class ServerCase(Sandbox):
     def setUp(self):
         super().setUp()
         import hub
@@ -119,6 +119,8 @@ class Server(Sandbox):
         self.assertEqual(status, 200)
         self.assertIn("HttpOnly", headers["Set-Cookie"])
 
+
+class Server(ServerCase):
     def test_auth_and_origin(self):
         self.assertEqual(self.call("status")[0], 401)
         self.assertEqual(self.call("login", {"code": "bad"})[0], 401)
