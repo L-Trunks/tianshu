@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#09090B"><title>天枢 · Tianshu</title>
+<link rel="icon" type="image/svg+xml" href="/icon.svg?v=1-tianshu"><link rel="apple-touch-icon" href="/icon-192.png?v=1-tianshu"><link rel="manifest" href="/manifest.webmanifest?v=1-tianshu">
+<link rel="stylesheet" href="/app.css?v=1-tianshu"><script defer src="/app.js?v=1-tianshu"></script>
+</head>
+<body>
+<section id="lock" hidden>
+  <form id="login"><img src="/icon.svg?v=1-tianshu" width="76" height="76" alt=""><h1>天枢</h1><p>Tianshu</p>
+    <label class="digits" id="digits"><input id="pin" type="password" autocomplete="one-time-code" aria-label="六位解锁码" inputmode="numeric" maxlength="6" required><span></span><span></span><span></span><span></span><span></span><span></span></label>
+    <p role="alert" id="bad">输入 6 位解锁码</p>
+  </form>
+</section>
+<div id="app" hidden>
+  <section id="home">
+    <header class="glass">
+      <div class="brand bar"><img src="/icon.svg?v=1-tianshu" width="34" height="34" alt=""><strong>天枢</strong><span class="grow" id="hostname"></span><button id="theme" aria-label="切换主题"></button><button id="logout" data-icon="lock" aria-label="锁定"></button></div>
+      <details id="host"><summary id="stats">正在连接主机…</summary><div id="metrics"></div></details>
+    </header>
+    <main>
+      <div class="bar heading"><h1 id="title">会话</h1><span class="grow" id="count"></span><button id="refresh" data-icon="refresh" aria-label="刷新列表"></button></div>
+      <div id="filters"><div class="search bar"><i data-icon="search"></i><input type="search" id="search" placeholder="搜索会话或项目" aria-label="搜索会话或项目"><button id="clear" data-icon="close" aria-label="清空搜索" hidden></button></div><div class="rail" id="chips"></div></div>
+      <section id="studioPanel" aria-label="语修工作台" hidden>
+        <div class="bar dict-record">
+          <button id="studioTextMic" hidden class="mic primary" data-icon="mic" aria-label="开始录音" disabled></button>
+          <div class="grow"><strong id="studioHint">点按录音</strong><p id="studioPrivacy"></p></div>
+          <select id="studioProvider" aria-label="本次润色引擎"></select>
+        </div>
+        <div class="voice-status bar" id="studioTextVoice" hidden><span class="grow" role="status"></span><button type="button" hidden>取消</button></div>
+        <div class="rail" id="studioStyles" role="group" aria-label="本次润色风格"></div>
+        <div class="dict-editor">
+          <div class="bar"><button id="compareDone" aria-pressed="true" disabled>润色后</button><button id="compareRaw" aria-pressed="false" disabled>原文</button><div class="grow"></div><button id="studioClear" aria-label="清空编辑框" data-icon="close"></button></div>
+          <textarea id="studioText" rows="4" maxlength="30000" placeholder="输入或粘贴需要整理的文字…" aria-label="语修编辑框"></textarea>
+          <div class="bar dict-actions"><button id="studioCopy" data-icon="copy">复制</button><button id="studioPush">推到电脑</button><button id="studioTask">发为新任务</button><button id="polishText" class="primary">润色</button></div>
+        </div>
+        <p id="studioState" role="status"></p>
+        <details id="studioSettings"><summary class="bar"><i data-icon="gear"></i><span class="grow">设置与热词</span><span id="dictDefault"></span><i data-icon="chevron"></i></summary>
+          <div class="dict-form">
+            <p>保存后，所有设备共用上方风格和引擎。润色会将文字和热词发送给所选服务，可能产生费用。故障时保留原文。</p>
+            <label class="check"><input type="checkbox" id="autoPolish">对话与新任务语音自动润色</label>
+            <label>热词 · 每行一个，或用逗号、顿号分隔<textarea id="hotwords" rows="3" placeholder="例如：天枢、Claude Code"></textarea></label>
+            <div id="hotkeyOptions" hidden>
+            <div class="bar"><label class="grow check"><input type="checkbox" id="hotkeyEnabled">电脑全局快捷键</label><label class="check"><input id="dictBeep" type="checkbox">提示音</label></div>
+            <div class="fields"><label>按住说话<select id="hotkey"><option>Mouse4</option><option>RightAlt</option><option>F9</option></select></label><label>点按润色选区<select id="selectionHotkey"><option>RightAlt</option><option>F9</option><option value="off">关闭</option></select></label></div>
+            <p id="hotkeyState"></p><p>Mouse4 是鼠标侧键。松开后粘贴到光标处；选区润色将替换所选文字。</p></div>
+            <button id="saveStudio" class="primary">保存设置</button>
+          </div>
+        </details>
+        <h2 class="bar dict-heading">语修历史<span id="dictCount"></span></h2>
+        <p id="dictStatus" role="status"></p><div id="dictList"></div>
+      </section>
+      <section id="relayPanel" aria-label="跨设备中转" hidden>
+        <div id="relayBox">
+          <textarea id="relayText" rows="3" aria-label="中转文字" placeholder="输入文字、链接、代码，或粘贴图片…"></textarea>
+          <div class="bar"><label class="check"><input id="toHost" type="checkbox">同时写入电脑剪贴板</label><button class="primary" id="relaySend" data-icon="up">发送</button></div>
+          <div class="bar relay-files"><button id="pickFiles" data-icon="upload">传文件</button><input type="file" id="relayFiles" multiple hidden><button id="hostPull" data-icon="clipboard">抓电脑剪贴板</button></div>
+          <div id="uploadStatus" role="progressbar" aria-label="上传进度" aria-valuemin="0" aria-valuemax="100" hidden><span id="uploadLabel"></span><span class="upload-track"><span id="uploadBar"></span></span></div>
+        </div>
+        <p id="relayState" role="status"></p><div id="relayList"></div>
+      </section>
+      <p id="info" role="status"></p><div id="list"></div><button id="empty">显示空会话</button>
+    </main>
+    <footer class="bottom glass"><nav class="bar"><button id="sessions" data-icon="chat">会话</button><button id="tasks" data-icon="jobs">任务<span id="badge" hidden></span></button><button id="studio" data-icon="wave" hidden>语修</button><button id="relay" data-icon="relay" hidden>中转</button><button class="primary" id="new" hidden data-icon="plus">新任务</button></nav></footer>
+  </section>
+  <section id="reader" hidden>
+    <header class="glass bar chathead"><button id="back" data-icon="back" aria-label="返回列表"></button><div id="avatar"></div><div class="grow"><h2 id="subject"></h2><p id="context"></p></div><button id="desktop" data-icon="terminal" title="复制电脑端续接命令" aria-label="复制电脑端续接命令" hidden></button><button id="latest" data-icon="refresh" aria-label="刷新记录"></button><button id="readerDelete" data-icon="trash" aria-label="删除会话" hidden></button></header>
+    <main><button id="earlier" hidden>加载更早记录</button><div id="thread"></div></main>
+    <footer class="bottom glass" id="dock">
+      <button id="jump" data-icon="down" aria-label="滚到底部" hidden></button>
+      <div id="running" class="bar" hidden><i class="dot pulse"></i><span id="progress" class="grow" role="status">正在执行</span><button id="midMode" type="button" aria-label="切换中途消息模式">中途插话</button><button id="stop" data-icon="stop">停止</button></div>
+      <div id="readonly" hidden>此记录没有可续接的会话 ID</div>
+      <div id="composer" hidden>
+        <button id="settings" class="bar"><i data-icon="gear"></i><span id="strategy"></span><span id="project"></span></button>
+        <div id="quick" class="rail" hidden></div>
+        <div class="bar inputbar"><button id="expand" data-icon="spark" aria-label="快捷短语"></button><textarea id="reply" rows="1" placeholder="继续对话…" aria-label="继续对话" maxlength="30000"></textarea><button id="replyMic" type="button" class="mic" data-icon="mic" aria-label="语音输入" hidden></button><button id="go" class="primary" data-icon="up" aria-label="发送并确认本次路由、权限与费用" aria-describedby="sendHint"></button></div>
+        <div class="voice-status bar" id="replyVoice" hidden><span class="grow" role="status"></span><button type="button" hidden>取消</button><button id="replyRestore" class="restore" type="button" hidden>还原原文</button></div>
+        <div id="sendHint" hidden>点发送即确认本次路由、权限与费用</div>
+      </div>
+    </footer>
+  </section>
+</div>
+<dialog id="deleteDialog" aria-labelledby="deleteTitle" aria-describedby="deleteSubject deleteEngine deleteDir deleteNote">
+  <h2 id="deleteTitle">删除会话？</h2>
+  <strong id="deleteSubject"></strong>
+  <div id="deleteEngine" class="bar"></div><p id="deleteDir"></p>
+  <p id="deleteNote">会话文件将移至主机归档目录，并保留恢复清单。</p>
+  <p id="deleteError" class="error" role="alert"></p>
+  <div class="bar actions"><button id="deleteCancel" autofocus>取消</button><button id="deleteConfirm" class="primary">确认删除</button></div>
+</dialog>
+<dialog id="drawer" aria-labelledby="action">
+  <form id="send">
+    <div class="bar sheethead"><h2 class="grow" id="action">新任务</h2><button id="close" type="button" data-icon="close" aria-label="收起"></button></div>
+    <div id="runners" role="group" aria-label="可派单引擎"></div>
+    <p id="dshMode" hidden>DeepSeek Harness · 工作区可写，非交互执行。支持排队与打断改派。</p>
+    <label>工作目录<input id="cwd" list="dirs" required autocomplete="off" spellcheck="false"><datalist id="dirs"></datalist></label>
+    <div class="rail" id="projects"></div>
+    <div class="fields">
+      <label id="modelField">模型<select id="model"><option value="">继承默认</option><option>sonnet</option><option>opus</option><option>haiku</option></select></label>
+      <label id="modeField">执行模式<select id="mode"><option value="">继承默认</option><option>plan</option><option>accept-edits</option></select></label>
+      <label id="effortField">推理强度<select id="effort"><option value="">继承默认</option><option>low</option><option>medium</option><option>high</option></select></label>
+      <label id="sandboxField">沙箱<select id="sandbox"><option value="workspace-write" selected>工作区可写 · workspace-write</option><option value="read-only">只读 · read-only</option></select></label>
+    </div>
+    <label id="nameField">会话名<input id="name" maxlength="70" placeholder="可选"></label>
+    <label class="check" id="split"><input id="fork" type="checkbox">分叉执行，保留原会话</label>
+    <div id="writing">
+      <label for="prompt">任务内容</label>
+      <div class="prompt-box"><textarea id="prompt" rows="4" maxlength="30000" placeholder="输入任务内容…"></textarea><button id="promptMic" type="button" class="mic" data-icon="mic" aria-label="任务语音输入" hidden></button></div>
+      <div class="voice-status bar" id="promptVoice" hidden><span class="grow" role="status"></span><button type="button" hidden>取消</button><button id="promptRestore" class="restore" type="button" hidden>还原原文</button></div>
+      <div class="rail" id="shortcuts"></div>
+    </div>
+    <p id="warning"></p><p id="sendError" role="alert"></p>
+    <label class="check" id="consent"><input id="confirmed" type="checkbox">已确认本次路由、权限与费用，允许发送</label>
+    <button id="submit" class="primary">派发任务</button>
+  </form>
+</dialog>
+<dialog id="lightbox" aria-label="图片预览">
+  <div class="bar lightbox-bar"><button type="button" id="lightClose" data-icon="close" aria-label="关闭预览"></button><span id="lightCount" class="grow"></span><a id="lightDownload" data-icon="download" download>下载</a></div>
+  <div id="lightStage"><img id="lightImage" alt=""></div>
+  <div class="bar lightbox-bar"><button id="lightPrev" type="button" data-icon="back" aria-label="上一张"></button><div class="grow"><strong id="lightName"></strong><small id="lightPath"></small></div><button id="lightNext" type="button" data-icon="next" aria-label="下一张"></button></div>
+</dialog>
+<div id="notice" hidden role="status"></div>
+</body></html>

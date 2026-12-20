@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="天枢 · 双翼航标">
+  <defs>
+    <linearGradient id="obsidian" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#141416"/><stop offset="1" stop-color="#070709"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#obsidian)" stroke="#fff" stroke-opacity=".14" stroke-width="2" d="M170 2H342C464 2 510 48 510 170V342C510 464 464 510 342 510H170C48 510 2 464 2 342V170C2 48 48 2 170 2Z"/>
+  <path fill="#fff" d="M256 72 83 399 220 323Z"/>
+  <path fill="#d4d4d7" d="M275 108 429 399 246 323Z"/>
+</svg>
