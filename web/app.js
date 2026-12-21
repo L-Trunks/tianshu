@@ -13,6 +13,13 @@ const compact=n=>n?Intl.NumberFormat('en',{notation:'compact',maximumFractionDig
 const baseName=s=>s?.split(/[\\/]/).filter(Boolean).pop()||'AI';
 const phrases=['汇报当前进展与阻塞点','运行测试并修到全绿','总结刚才改动并列文件清单','继续推进下一步'];
 const paths={
+  bell:'M4 17c-1 0-1.2-1-.6-1.8C5 13.4 5.5 11 5.5 9a6.5 6.5 0 1 1 13 0c0 2 .5 4.4 2.1 6.2.6.8.4 1.8-.6 1.8ZM9.5 20a2.8 2.8 0 0 0 5 0',
+  quiet:'M3 3l18 18M6 6c-.8 1.2-.5 3-.7 4.6-.3 2.3-1.3 4-2.3 5.4l1 1h13M9.5 20a2.8 2.8 0 0 0 5 0M10 3a6.5 6.5 0 0 1 8.5 6c0 1.5.2 3 .8 4.5',
+  alert:'M12 3 2 20h20ZM12 9v5m0 2.8v.2',
+  interrupted:'M8 7v10m8-10v10',
+  failure:'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM12 7v6m0 3v.3',
+  done:'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM8 12l3 3 5-6',
+  allRead:'M2 12l5 5 10-11M10 15l3 3L23 7',
   trash:'M3 6h18M9 6V3h6v3M5 6l1 13a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2l1-13M10 10v7m4-7v7',
   wave:'M3 10v4m4-8v12m5-15v18m5-14v10m4-7v4',
   relay:'M3 7h17l-4-4m5 14H4l4 4M4 17l4-4m12-6-4 4',
@@ -379,6 +386,7 @@ function digits(){
   document.querySelectorAll('#digits span').forEach((n,i)=>{n.classList.toggle('filled',i<input.value.length);n.classList.toggle('cursor',i===input.value.length)});
 }
 function lock(){
+  inbox.reset();
   deleteDialog.close();deleteTarget=null;canDelete=false;listStamp='';commandsEnabled=false;commandCatalog.clear();
   clearStudio();
   relayEpoch++;relayStamp='';transferQueue.length=0;$('relayList').replaceChildren();$('relayText').value='';$('toHost').checked=false;
@@ -393,11 +401,12 @@ async function login(code){
 }
 $('pin').oninput=()=>{digits();if($('pin').value.length===6)login($('pin').value)};
 $('login').onsubmit=e=>{e.preventDefault();if($('pin').value.length===6)login($('pin').value)};
-$('logout').onclick=run(async()=>{await api('logout',{});forget();lock()});
+$('logout').onclick=run(async()=>{await inbox.unsubscribeOnLock();await api('logout',{});forget();lock()});
 async function monitor(){
   const s=await api('status');const g=s.gpu;
 
   const capabilities=s.capabilities||[];
+  inbox.configure(capabilities.includes('notifications'),capabilities.includes('host-toast'));
   const available=capabilities.includes('commands');
   if(commandsEnabled!==available){commandsEnabled=available;if(!available)closeCommands(true);if(current)dock()}
   updateEngines(Array.isArray(s.engines)?s.engines:[]);
@@ -1467,8 +1476,378 @@ $('send').onsubmit=async e=>{
   busy(true);try{await dispatch(text)}finally{busy(false)}
 };
 $('drawer').onclick=e=>{if(e.target===$('drawer')&&!sending)dismiss($('drawer'))};
+const inbox=(()=>{
+  const dialog=$('inbox'),form=$('inboxForm'),banner=$('inboxBanner');
+  const fields=form.elements,baseTitle=document.title;
+  const typeNames={'job.completed':'任务完成','job.failed':'任务失败','job.cancelled':'任务中断','job.needs_attention':'需确认','system.alert':'系统通知'};
+  const filters={all:'全部',unread:'未读',task:'任务',attention:'需确认',system:'系统'};
+  const symbols={'job.completed':'done','job.failed':'failure','job.cancelled':'interrupted','job.needs_attention':'alert','system.alert':'bell'};
+  const switches={inboxMaster:{enabled:'接收通知'},inboxTypes:{completed:'任务完成',failed:'任务失败与中断',attention:'需人工确认',system:'系统与脚本通知'},inboxQuiet:{muted:'立即静音',dnd:'定时免打扰'},inboxUrgent:{urgent:'任务失败与需确认时仍提醒'},inboxDevice:{browser:'浏览器系统通知',push:'后台 Web Push · 锁屏或关页',foreground:'前台打开时也同步到系统通知栏'},inboxFeedback:{sound:'提示音',vibrate:'震动',desktop:'电脑桌面通知'},inboxWebhook:{webhook_enabled:'自定义 Webhook'}};
+  const preferenceKeys=[];
+  let enabled=false,snapshot=null,feed=null,category='all',epoch=0,revision=0,seen=0,activeBanner,noticeTimer,fadeTimer,hideTimer,syncTimer,audio,connecting;
+  let pendingId=new URLSearchParams(location.search).get('notification');
+  const deviceId=()=>localStorage.hubDeviceId||(localStorage.hubDeviceId=crypto.randomUUID());
+  const isVisible=()=>!document.hidden&&!$('app').hidden;
+  const selected=x=>category==='all'||(category==='unread'?!x.read_at:x.category===category);
+  const sameThread=x=>!!current&&((x.job_id&&x.job_id===job?.id)||(x.session_id&&x.engine===current.engine&&x.session_id===current.sid));
+  const testId=id=>typeof id==='string'&&/^[a-zA-Z0-9_-]{1,128}$/.test(id);
+  function say(message){
+    if(!dialog.open)return toast(message);
+    clearTimeout(noticeTimer);$('inboxNotice').textContent=message;show('inboxNotice');noticeTimer=setTimeout(()=>show('inboxNotice',false),3200);
+  }
+  function handle(fn){return async e=>{
+    const button=e.currentTarget;if(button.disabled)return;button.disabled=true;
+    try{await fn(e)}catch(err){say(err.message)}finally{
+      button.disabled=false;
+      if(button===fields.push||button===fields.browser)permission();
+      else if(button===$('inboxReadAll')||button===$('inboxClear'))draw();
+    }
+  }}
+  function option(group,name,text,value){
+    const label=el('label','inbox-option',text),input=el('input');input.type='checkbox';input.name=name;
+    if(value)input.value=value;label.append(input);$(group).append(label);
+  }
+  for(const [group,entries] of Object.entries(switches))for(const [key,label] of Object.entries(entries)){
+    option(group,key,label);if(group!=='inboxDevice')preferenceKeys.push(key);
+  }
+  for(const [key,label] of Object.entries(typeNames))option('webhookTypes','webhook_types',label,key);
+  for(const [key,label] of Object.entries(filters)){
+    const b=button(label,()=>{category=key;draw();dialog.scrollTop=0});b.dataset.kind=key;$('inboxFilters').append(b);
+  }
+  function badging(count){
+    const n=Number(count)||0;show('bellBadge',n>0);$('bellBadge').textContent=n>99?'99+':String(n);
+    $('bell').setAttribute('aria-label',n?`通知中心，${n} 条未读`:'通知中心');
+    document.title=n?`(${n}) ${baseTitle}`:baseTitle;
+    const result=n?navigator.setAppBadge?.(n):navigator.clearAppBadge?.();result?.catch(()=>{});
+  }
+  function symbol(i,x){i.className='event-symbol '+x.severity;i.replaceChildren(icon(symbols[x.type]||'bell'))}
+  function row(x){
+    const article=el('article','event-row'+(x.read_at?'':' unread'));article.dataset.id=x.id;
+    const main=button('',()=>open(x),'event-main'),mark=el('i'),content=el('div','grow'),head=el('div','bar');
+    symbol(mark,x);head.append(el('strong','grow',x.title),el('time','',relative(x.created_at)));
+    content.append(head);if(x.body)content.append(el('p','',x.body));main.append(mark,content);
+    const actions=el('div','bar event-actions'),meta=el('span','grow');
+    const source=engines[x.engine]||x.source||'';meta.append(el('b','',typeNames[x.type]||'系统通知'));
+    if(source)meta.append(el('span','','· '+source));actions.append(meta);
+    for(const [kind,label] of [['read','已读'],['dismiss','忽略']]){
+      if(kind==='read'&&x.read_at)continue;
+      const b=el('button','event-'+kind,label);b.onclick=handle(()=>sync(kind,{id:x.id}));
+      if(kind==='read')b.prepend(icon('check'));actions.append(b);
+    }
+    article.append(main,actions);return article;
+  }
+  function draw(){
+    if(!snapshot)return;
+    const {settings,items,unread}=snapshot;
+    badging(unread);
+    if(!dialog.open)return;
+    $('inboxMute').setAttribute('aria-pressed',String(settings.muted));
+    $('inboxMute').title=settings.muted?'关闭静音':'立即静音';
+    $('inboxCount').textContent=form.hidden&&unread?unread+' 未读':'';
+    if(!form.hidden){channelState();return}
+    trayGuide();
+    $('inboxReadAll').disabled=!unread;$('inboxClear').disabled=!items.some(x=>x.read_at);
+    for(const b of $('inboxFilters').children)b.setAttribute('aria-pressed',String(category===b.dataset.kind));
+    const list=$('inboxList'),rows=items.filter(selected),existing=new Map([...list.children].map(n=>[n.dataset.id,n]));
+    let anchor=list.firstElementChild;
+    for(const x of rows){
+      let n=existing.get(x.id);
+      if(!n||Number(n.dataset.seq)!==x.seq||n.classList.contains('unread')===!!x.read_at){
+        n=row(x);n.dataset.seq=x.seq;list.insertBefore(n,anchor);
+      }else{
+        existing.delete(x.id);if(n!==anchor)list.insertBefore(n,anchor);n.querySelector('time').textContent=relative(x.created_at);
+      }
+      anchor=n.nextElementSibling;
+    }
+    for(const n of existing.values())n.remove();
+    show('inboxEmpty',!rows.length);$('inboxEmpty').querySelector('p').textContent=category==='unread'?'已全部读完':'暂无'+(category==='all'?'':filters[category])+'通知';
+  }
+  function hideBanner(now=false){
+    clearTimeout(hideTimer);clearTimeout(fadeTimer);activeBanner=null;
+    const finish=()=>{show('inboxBanner',false);banner.classList.remove('leaving');banner.querySelector('strong').textContent='';banner.querySelector('p').textContent=''};
+    if(now||reduced.matches||banner.hidden)return finish();
+    banner.classList.add('leaving');fadeTimer=setTimeout(finish,190);
+  }
+  $('bannerHide').onclick=()=>hideBanner();$('bannerGo').onclick=run(()=>{if(activeBanner)return open(activeBanner)});
+  function showBanner(x){
+    hideBanner(true);activeBanner=x;symbol(banner.querySelector('i'),x);
+    banner.querySelector('strong').textContent=x.title;banner.querySelector('p').textContent=x.body||'';
+    show('inboxBanner');hideTimer=setTimeout(hideBanner,x.severity==='error'||x.category==='attention'?8000:5000);
+  }
+  function unlockSound(){
+    try{
+      audio??=new (window.AudioContext||window.webkitAudioContext)();
+      if(audio.state==='suspended')audio.resume().catch(()=>{});
+    }catch{}
+  }
+  document.addEventListener('pointerdown',()=>{if(snapshot?.settings.sound)unlockSound()},{passive:true});
+  function feedback(x){
+    const low=x.severity==='error'||x.type==='job.cancelled';
+    if(snapshot.settings.vibrate&&navigator.vibrate)navigator.vibrate(low?[30,55,35]:20);
+    if(!snapshot.settings.sound||audio?.state!=='running')return;
+    for(const [i,hz] of (low?[330,247]:[660,988]).entries()){
+      const oscillator=audio.createOscillator(),gain=audio.createGain(),start=audio.currentTime+i*.105;
+      oscillator.frequency.value=hz;gain.gain.setValueAtTime(0,start);gain.gain.linearRampToValueAtTime(.048,start+.008);gain.gain.exponentialRampToValueAtTime(.0001,start+.19);
+      oscillator.connect(gain).connect(audio.destination);oscillator.start(start);oscillator.stop(start+.2);
+    }
+  }
+  async function browserAlert(x){
+    const allowed=()=>enabled&&!$('app').hidden&&trayEnabled()&&
+      (document.hidden||localStorage.hubForegroundNotify==='1'&&!sameThread(x));
+    if(!allowed())return;
+    const icon='/icon-192.png?v=12-tianshu',tag='hub-'+x.id;
+    const options={body:x.body,tag,icon,badge:icon,data:{id:x.id},renotify:true,
+      timestamp:Math.round((x.created_at||Date.now()/1000)*1000),
+      requireInteraction:x.severity==='error'||x.category==='attention'};
+    const showOnce=async()=>{
+      if(!allowed()||shownTags.has(tag))return;
+      const reg=await navigator.serviceWorker?.getRegistration();
+      if(reg?.getNotifications&&(await reg.getNotifications({tag}).catch(()=>[])).length)return;
+      if(!allowed()||shownTags.has(tag))return;
+      shownTags.add(tag);if(shownTags.size>300)shownTags.delete(shownTags.values().next().value);
+      try{
+        if(reg?.showNotification)await reg.showNotification(x.title,options);
+        else{const n=new Notification(x.title,options);n.onclick=()=>{window.focus();run(()=>open(x))();n.close()}}
+      }catch(err){shownTags.delete(tag);throw err}
+    };
+    try{await (navigator.locks?navigator.locks.request(tag,showOnce):showOnce())}
+    catch{}
+  }
+  const trayEnabled=()=>window.Notification?.permission==='granted'&&(localStorage.hubBrowserNotify==='1'||localStorage.hubPush==='1');
+  const shownTags=new Set();
+  function announce(x){
+    if(x.read_at||x.dismissed||x.category==='relay')return;
+    if(isVisible()&&sameThread(x)){
+      sync('read',{id:x.id}).catch(()=>{});return;
+    }
+    if(x.silent||Date.now()/1000-x.created_at>90)return;
+    if(isVisible()){
+      if(!document.querySelector('dialog[open]'))showBanner(x);
+      feedback(x);
+    }
+    browserAlert(x);
+  }
+  function apply(data,initial=false){
+    if(!enabled||$('app').hidden||!Array.isArray(data.items))return;
+    const items=data.items.filter(x=>!x.dismissed&&x.category!=='relay');
+    const fresh=initial?[]:items.filter(x=>x.seq>seen).reverse();
+    seen=Math.max(seen,data.seq);snapshot={...data,items,unread:items.filter(x=>!x.read_at).length};
+    if(activeBanner&&(!snapshot.settings.enabled||!snapshot.items.some(x=>x.id===activeBanner.id&&!x.read_at)))hideBanner();
+    draw();for(const x of fresh)announce(x);
+  }
+  async function sync(action='',payload){
+    if(!enabled||$('app').hidden)return;
+    const rev=++revision,session=epoch;
+    const data=await api('notifications'+(action?'/'+action:''),payload);
+    if(session!==epoch)return;
+    if(rev!==revision||snapshot&&data.seq<snapshot.seq){if(action)refreshSoon();return}
+    apply(data,!snapshot);
+  }
+  function refreshSoon(){clearTimeout(syncTimer);syncTimer=setTimeout(()=>sync().catch(()=>{}),100)}
+  function connect(){
+    if(feed||!enabled||!snapshot||$('app').hidden||!window.EventSource)return;
+    const channel=feed=new EventSource('/api/notifications/stream?since='+seen);
+    let opened=false;
+    channel.onopen=()=>{if(opened&&feed===channel)refreshSoon();opened=true};
+    channel.onmessage=e=>{
+      if(feed!==channel||!snapshot)return;
+      try{
+        const x=JSON.parse(e.data);if(!(x.seq>seen))return;
+        const items=[x,...snapshot.items.filter(r=>r.id!==x.id)].slice(0,300);
+        apply({...snapshot,items,seq:x.seq,unread:items.filter(r=>!r.read_at&&!r.dismissed).length});
+      }catch{refreshSoon()}
+    };
+    channel.addEventListener('sync',()=>{if(feed===channel)refreshSoon()});
+    channel.onerror=()=>{if(feed===channel&&channel.readyState===EventSource.CLOSED){channel.close();feed=null}};
+  }
+  function reset(){
+    enabled=false;epoch++;revision++;feed?.close();feed=null;connecting=null;seen=0;snapshot=null;
+    clearTimeout(syncTimer);clearTimeout(noticeTimer);clearSecrets();form.reset();hideBanner(true);dialog.close();
+    shownTags.clear();$('inboxList').replaceChildren();$('inboxNotice').textContent='';$('webhookState').textContent='';show('bell',false);badging(0);
+  }
+  function configure(available,desktop){
+    fields.desktop.closest('label').hidden=!desktop;
+    fields.desktop.disabled=!desktop;
+    if(available===enabled)return;
+    if(!available)return reset();
+    enabled=true;show('bell');if(!$('app').hidden)resumeInbox();
+  }
+  async function refresh(){
+    if(!enabled||$('app').hidden)return;
+    if(!connecting)connecting=sync().then(connect).finally(()=>{connecting=null});
+    return connecting;
+  }
+  const resumeInbox=()=>refresh().catch(()=>{});
+  window.addEventListener('pagehide',()=>{feed?.close();feed=null});
+  window.addEventListener('pageshow',e=>{if(e.persisted)resumeInbox()});
+  async function open(x){
+    if(!enabled||$('app').hidden)return;
+    const session=epoch;hideBanner();
+    if(voice||sending||current&&$('reply').value.trim()&&!sameThread(x)||[...document.querySelectorAll('dialog[open]')].some(n=>n!==dialog))return say('先完成当前操作，再打开通知');
+    if(!x.read_at)await sync('read',{id:x.id});
+    if(session!==epoch)return;
+    const target=x.action||{};
+    if(!['session','task'].includes(target.kind)){
+      if(!dialog.open)openCenter();
+      category='all';draw();
+      const n=[...$('inboxList').children].find(n=>n.dataset.id===x.id);n?.scrollIntoView({block:'center'});if(n)enter(n);return;
+    }
+    if(sameThread(x)){dismiss(dialog);bottom();return}
+    const [data,jobs]=await Promise.all([api('sessions?empty=1'),api('jobs')]);if(session!==epoch)return;
+    const task=jobs.find(j=>j.id===(target.job_id||x.job_id));
+    const sid=target.session_id||x.session_id||jobSid(task),engine=target.engine||x.engine||task?.engine;
+    const found=data.items.find(item=>item.engine===engine&&item.sid===sid&&!item.indexOnly);
+    if(!found&&(!task||task.sessionArchived))return say('记录暂不可用，可能已归档');
+    dismiss(dialog);setTab(found?'sessions':'tasks');
+    await openSaved({engine,sid,jobId:task?.id,key:found?.key},data.items,jobs);
+  }
+  async function launch(id){
+    if(!testId(id))return false;
+    if(!enabled||$('app').hidden){pendingId=id;return false}
+    await refresh();
+    const x=snapshot?.items.find(r=>r.id===id);
+    if(!x){say('通知已移出或暂不可用');return false}
+    await open(x);return true;
+  }
+  navigator.serviceWorker?.addEventListener('message',e=>{
+    if(e.data?.type==='hub-notification'&&e.source?.scriptURL&&new URL(e.source.scriptURL).origin===location.origin)run(()=>launch(e.data.id))();
+  });
+  async function startInbox(){
+    if(!enabled)return false;
+    if(!pendingId){resumeInbox();return false}
+    const id=pendingId;pendingId=null;history.replaceState(null,'','/');
+    try{return await launch(id)}catch{return false}
+  }
+  function openCenter(){
+    hideBanner(true);category='all';settingsMode(false);if(!dialog.open)dialog.showModal();draw();
+  }
+  $('bell').onclick=run(async()=>{openCenter();await refresh();draw()});
+  $('inboxClose').onclick=()=>dismiss(dialog);
+  dialog.onclose=()=>{clearSecrets();show('inboxNotice',false);dialog.classList.remove('leaving')};
+  dialog.oncancel=e=>{e.preventDefault();if(!form.hidden)settingsMode(false);else dismiss(dialog)};
+  dialog.onclick=e=>{if(e.target===dialog&&e.clientY<dialog.getBoundingClientRect().top)dismiss(dialog)};
+  $('inboxReadAll').onclick=handle(()=>sync('read-all',{}));
+  $('inboxClear').onclick=handle(()=>sync('clear-read',{}));
+  $('inboxMute').onclick=handle(async()=>{const muted=!snapshot.settings.muted;await sync('settings',{muted});say(muted?'已静音，通知仍会保留':'已关闭立即静音')});
+  function clearSecrets(){fields.webhook_url.value='';fields.webhook_token.value=''}
+  function channelState(){
+    const channels=snapshot?.channels||{};
+    $('inboxChannelState').textContent=[['push','推送'],['desktop','桌面']].filter(([id])=>channels[id]&&(id!=='desktop'||!fields.desktop.disabled)).map(([id,name])=>name+'：'+channels[id]).join(' · ');
+    $('webhookState').textContent=[snapshot?.settings.webhook_host,channels.webhook].filter(Boolean).join(' · ');
+  }
+  function trayGuide(){
+    const supported=!!window.Notification&&window.isSecureContext;
+    const granted=supported&&Notification.permission==='granted';
+    const denied=supported&&Notification.permission==='denied';
+    show('trayGuide',supported&&(!granted||localStorage.hubBrowserNotify!=='1'));
+    show('trayEnable',!denied);
+    $('trayTitle').textContent=denied?'系统通知已被阻止':'开启系统通知栏提醒';
+    $('trayHint').textContent=denied?'请在浏览器网站设置中允许通知，再回到这里。':'同时尝试后台推送，锁屏可能显示摘要。';
+  }
+  window.addEventListener('focus',()=>{if(enabled&&dialog.open)trayGuide()});
+  $('trayEnable').onclick=handle(async()=>{
+    const session=epoch;
+    try{await allowNotification()}finally{trayGuide()}
+    if(!enabled||session!==epoch)return;
+    localStorage.hubBrowserNotify='1';trayGuide();permission();
+    try{
+      await push(true);
+      if(session===epoch)say('系统通知与后台推送已开启');
+    }catch{
+      if(session===epoch)say('当前浏览器或网络不支持锁屏推送，页面运行期间仍可收到系统通知');
+    }finally{if(session===epoch)permission()}
+  });
+  function permission(){
+    const supported=!!window.Notification&&window.isSecureContext;
+    const value=supported?Notification.permission:'unsupported';
+    const pushSupported=supported&&'serviceWorker' in navigator&&'PushManager' in window&&!!crypto.randomUUID;
+    $('inboxPermission').textContent=({unsupported:'此环境不支持系统通知，请使用 HTTPS。',denied:'通知被阻止，请在浏览器网站设置中允许。',granted:'通知权限已允许。',default:'开启后，浏览器会请求通知权限。'})[value]+(pushSupported?'':' 此浏览器不支持后台推送；iPhone 可从主屏幕打开天枢。');
+    fields.foreground.checked=localStorage.hubForegroundNotify==='1';
+    fields.browser.checked=value==='granted'&&localStorage.hubBrowserNotify==='1';fields.browser.disabled=!supported||value==='denied';
+    fields.push.checked=localStorage.hubPush==='1';fields.push.disabled=!fields.push.checked&&(!pushSupported||value==='denied');
+  }
+  function displayFields(){
+    show('inboxHours',fields.dnd.checked);show('webhookFields',fields.webhook_enabled.checked);
+    fields.webhook_url.required=fields.webhook_enabled.checked&&!snapshot?.settings.webhook_configured;
+    fields.webhook_url.placeholder=snapshot?.settings.webhook_configured?'已保存 · 留空不更改':'https://…';
+    $('webhookTest').disabled=!snapshot?.settings.webhook_enabled||!snapshot.settings.webhook_configured;
+  }
+  fields.webhook_enabled.onchange=fields.dnd.onchange=displayFields;
+  function settingsMode(on){
+    clearSecrets();show('inboxMain',!on);show('inboxForm',on);show('inboxBack',on);show('inboxSettings',!on);show('inboxMute',!on);show('inboxNotice',false);
+    $('inboxTitle').textContent=on?'通知设置':'通知中心';dialog.scrollTop=0;
+    if(on){
+      const settings=snapshot.settings;
+      for(const key of preferenceKeys)fields[key].checked=!!settings[key];
+      for(const key of ['dnd_start','dnd_end','webhook_kind'])fields[key].value=settings[key];
+      for(const b of fields.webhook_types)b.checked=settings.webhook_types.includes(b.value);
+      permission();displayFields();
+    }
+    draw();
+  }
+  $('inboxSettings').onclick=handle(async()=>{if(!snapshot)await refresh();if(snapshot)settingsMode(true)});
+  $('inboxBack').onclick=()=>settingsMode(false);
+  async function allowNotification(){
+    if(Notification.permission!=='granted'&&await Notification.requestPermission()!=='granted')throw Error('未获得通知权限');
+  }
+  fields.foreground.onchange=()=>{localStorage.hubForegroundNotify=fields.foreground.checked?'1':'0'};
+  fields.browser.onchange=handle(async()=>{
+    try{if(fields.browser.checked)await allowNotification();localStorage.hubBrowserNotify=fields.browser.checked?'1':'0'}
+    finally{permission()}
+  });
+  async function push(on){
+    const session=epoch;
+    if(on)await allowNotification();
+    const device_id=deviceId();
+    const reg=await navigator.serviceWorker?.getRegistration();
+    if(on&&!reg?.pushManager)throw Error('推送服务尚未就绪，请刷新页面后重试');
+    let subscription=await reg?.pushManager?.getSubscription();
+    if(on){
+      const {publicKey}=await api('notifications/vapid-key');
+      const key=Uint8Array.from(atob(publicKey.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));
+      subscription??=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:key});
+      try{
+        if(session!==epoch||!enabled)throw Error('设备已锁定');
+        await api('notifications/push/subscribe',{device_id,subscription:subscription.toJSON()});
+        if(session!==epoch||!enabled)throw Error('设备已锁定');
+      }
+      catch(err){await subscription.unsubscribe().catch(()=>{});throw err}
+    }else{
+      await api('notifications/push/unsubscribe',{device_id});
+      if(subscription)await subscription.unsubscribe().catch(()=>{});
+    }
+    localStorage.hubPush=on?'1':'0';
+  }
+  fields.push.onchange=handle(async()=>{
+    try{const on=fields.push.checked;await push(on);say(on?'本设备已订阅后台推送':'已关闭本设备后台推送')}
+    finally{permission()}
+  });
+  fields.sound.onchange=()=>{if(fields.sound.checked)unlockSound()};
+  $('webhookTest').onclick=handle(async()=>{await api('notifications/webhook/test',{});say('已提交测试，请稍后查看通道状态');setTimeout(refreshSoon,5500)});
+  form.onsubmit=async e=>{
+    e.preventDefault();if($('inboxSave').disabled)return;
+    const patch={};for(const key of preferenceKeys)if(!fields[key].disabled)patch[key]=fields[key].checked;
+    for(const key of ['dnd_start','dnd_end','webhook_kind'])patch[key]=fields[key].value;
+    patch.webhook_types=[...fields.webhook_types].filter(x=>x.checked).map(x=>x.value);
+    if(patch.webhook_enabled&&!patch.webhook_types.length)return say('请至少选择一类外部通知');
+    if(patch.webhook_enabled)for(const key of ['webhook_url','webhook_token'])if(fields[key].value.trim())patch[key]=fields[key].value.trim();
+    $('inboxSave').disabled=true;
+    try{await sync('settings',patch);settingsMode(false);say('已保存通知设置')}
+    catch(err){say(err.message)}finally{$('inboxSave').disabled=false}
+  };
+  async function unsubscribeOnLock(){
+    if(!enabled||localStorage.hubPush!=='1')return;
+    const device_id=deviceId();
+    try{await api('notifications/push/unsubscribe',{device_id})}catch{}
+    localStorage.hubPush='0';
+    try{const reg=await navigator.serviceWorker?.getRegistration();const sub=await reg?.pushManager?.getSubscription();if(sub)sub.unsubscribe().catch(()=>{})}catch{}
+  }
+  return {configure,reset,unsubscribeOnLock,start:startInbox,resume:resumeInbox,fallback(){if(enabled&&(!feed||feed.readyState!==EventSource.OPEN))resumeInbox()}};
+})();
+
 async function start(){
   await monitor();projects=await api('projects');show('lock',false);show('app');
+  if(await inbox.start())return;
   let saved;
   try{saved=JSON.parse(localStorage.lastSession||'null')}catch{forget()}
   if(!saved&&localStorage.lastJob)saved={jobId:localStorage.lastJob};
@@ -1485,7 +1864,8 @@ async function tick(){
   if($('app').hidden||document.hidden)return;
   try{
     await monitor();
-    if(deleteDialog.open||deleting)return;
+    inbox.fallback();
+    if(deleteDialog.open||deleting||$('inbox').open)return;
     if(!current&&!$('drawer').open&&(tab==='relay'||!$('list').contains(document.activeElement)))await refresh();
     else if(current&&!stream&&!sending&&!$('drawer').open){
       const rev=version,jobs=await api('jobs');if(rev!==version||stream||sending)return;
@@ -1496,6 +1876,8 @@ async function tick(){
 setInterval(tick,12000);
 function resume(){
   if(document.hidden||$('app').hidden||deleteDialog.open||deleting)return;
+  inbox.resume();
+  if($('inbox').open)return;
   if(tab==='studio'&&!current){run(refreshStudio)();return}
   if(tab==='relay'&&!current){run(refreshRelay)();return}
   if(!current||sending||$('drawer').open){tick();return}

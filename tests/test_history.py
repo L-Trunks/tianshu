@@ -4,6 +4,7 @@ import os
 import sqlite3
 import sys
 import time
+from contextlib import closing
 from pathlib import Path
 from threading import RLock
 from types import SimpleNamespace
@@ -329,27 +330,216 @@ class HistoryTests(Sandbox):
                 self.archive.archive(self.app, self.key("codex"))
         self.assertTrue(path.is_file())
 
-    def test_agy_archive_moves_database_annotation_and_transcript_tree(self):
-        path = self.agy()
-        db = self.put(f".gemini/antigravity-cli/conversations/{SID}.db", b"database")
+    def agy_archive_fixture(self):
+        log = self.agy()
+        relative = f".gemini/antigravity-cli/conversations/{SID}.db"
+        db = self.put(relative, b"")
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute("PRAGMA journal_mode=MEMORY")
+            conn.execute("CREATE TABLE fixture (message TEXT)")
+            conn.execute("INSERT INTO fixture VALUES ('archived')")
+            conn.commit()
+        old = time.time() - 120
+        os.utime(db, (old, old))
+        wal = self.put(relative + "-wal", b"")
+        shm = self.put(relative + "-shm", bytes(32768))
         annotation = self.put(f".gemini/antigravity-cli/annotations/{SID}.pbtxt", b'title: "title"\n')
-        originals = {source: source.read_bytes() for source in (path, db, annotation)}
+        self.jobs.agy_states = lambda: {SID: "idle"}
         self.lib.scan()
+        return db, wal, shm, annotation, log
+
+    def agy_manifest(self):
+        (journal,) = self.trash.glob("*/*/restore-manifest.jsonl")
+        return [json.loads(line) for line in journal.read_text("utf8").splitlines()]
+
+    def test_agy_archive_moves_sqlite_group_annotation_and_transcript_tree(self):
+        db, wal, shm, annotation, log = self.agy_archive_fixture()
+        brain = log.parents[2]
+        attachment = self.put(brain.relative_to(self.home) / "attachment.txt", b"attachment\n")
+        originals = {src: src.read_bytes() for src in (db, wal, shm, annotation, log, attachment)}
         result = self.archive.archive(self.app, self.key("antigravity"))
-        self.assertEqual(result["archived"], 3)
+        self.assertEqual(result["archived"], 5)
+        rows = self.agy_manifest()
+        self.assertEqual([row["status"] for row in rows], ["planned"] * 5 + ["ok"] * 5)
+        self.assertEqual(len({row["operation"] for row in rows}), 1)
+        self.assertEqual({Path(row["source"]) for row in rows[:5]}, {db, wal, shm, annotation, brain})
         for source, data in originals.items():
             dest = Path(result["archive_dir"]) / "files" / source.relative_to(self.home)
             self.assertEqual(dest.read_bytes(), data)
             self.assertFalse(source.exists())
+        self.assertFalse(self.lib.data)
+
+    def test_agy_requires_explicit_idle(self):
+        sources = self.agy_archive_fixture()
+        key = self.key("antigravity")
+        for states in (None, {}, {OTHER: "idle"}, {SID: "active"}, {SID: "waiting"}):
+            with self.subTest(states=states):
+                self.jobs.agy_states = lambda: states
+                with self.assertRaises(self.archive.Busy):
+                    self.archive.archive(self.app, key)
+                self.assertTrue(all(src.is_file() for src in sources))
+        self.assertFalse(list(self.trash.iterdir()))
 
     def test_agy_wal_blocks_archive(self):
-        path = self.agy()
-        self.put(f".gemini/antigravity-cli/conversations/{SID}.db-wal", b"fixture")
-        self.lib.scan()
+        db, wal, shm, annotation, log = self.agy_archive_fixture()
+        self.put(wal.relative_to(self.home), b"WAL frame")
         with self.assertRaises(self.archive.Busy):
             self.archive.archive(self.app, self.key("antigravity"))
-        self.assertTrue(path.is_file())
+        self.assertTrue(all(src.is_file() for src in (db, wal, shm, annotation, log)))
         self.assertFalse(list(self.trash.iterdir()))
+
+    def test_agy_journal_blocks_archive_even_when_empty(self):
+        sources = self.agy_archive_fixture()
+        relative = sources[0].relative_to(self.home).as_posix() + "-journal"
+        for data in (b"", b"rollback journal"):
+            with self.subTest(data=data):
+                journal = self.put(relative, data)
+                with self.assertRaises(self.archive.Busy):
+                    self.archive.archive(self.app, self.key("antigravity"))
+                self.assertEqual(journal.read_bytes(), data)
+                self.assertTrue(all(src.is_file() for src in sources))
+        self.assertFalse(list(self.trash.iterdir()))
+
+    def test_idle_agy_locked_files_block_before_any_move(self):
+        sources = self.agy_archive_fixture()
+        for path in sources:
+            with self.subTest(path=path.name), path.open("rb") as held:
+                if os.name == "posix":
+                    import fcntl
+
+                    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(self.archive.Busy):
+                    self.archive.archive(self.app, self.key("antigravity"))
+                self.assertTrue(all(src.is_file() for src in sources))
+        self.assertFalse(list(self.trash.iterdir()))
+
+    def test_agy_wal_growth_at_move_boundary_keeps_group_in_place(self):
+        db, wal, shm, annotation, log = self.agy_archive_fixture()
+        original_reader = self.archive.locked_reader
+        original_validate = self.archive.validate
+
+        def reader(path, **kwargs):
+            # Model a writer that can bypass the WAL lease and change the real file.
+            return wal.open("rb") if path == wal else original_reader(path, **kwargs)
+
+        def validate(home, path, folder):
+            info = original_validate(home, path, folder)
+            if home == self.trash:
+                with wal.open("ab") as stream:
+                    stream.write(b"new WAL frame")
+            return info
+
+        with (
+            patch.object(self.archive, "locked_reader", side_effect=reader),
+            patch.object(self.archive, "validate", side_effect=validate),
+        ):
+            with self.assertRaises(self.archive.Busy):
+                self.archive.archive(self.app, self.key("antigravity"))
+        self.assertEqual(wal.read_bytes(), b"new WAL frame")
+        self.assertTrue(all(src.is_file() for src in (db, shm, annotation, log)))
+        self.assertTrue(all(not Path(row["destination"]).exists() for row in self.agy_manifest()))
+
+    def test_agy_new_sidecar_after_manifest_aborts_before_any_move(self):
+        log = self.agy()
+        base = ".gemini/antigravity-cli/conversations"
+        db = self.put(f"{base}/{SID}.db", b"database")
+        self.jobs.agy_states = lambda: {SID: "idle"}
+        self.lib.scan()
+        original_write = self.archive.write_entries
+
+        def write_entries(stream, entries):
+            rows = list(entries)
+            original_write(stream, rows)
+            if rows[0]["status"] == "planned":
+                self.put(f"{base}/{SID}.db-shm", bytes(32768))
+
+        with patch.object(self.archive, "write_entries", side_effect=write_entries):
+            with self.assertRaises(self.archive.Busy):
+                self.archive.archive(self.app, self.key("antigravity"))
+        self.assertTrue(db.is_file() and log.is_file())
+        self.assertEqual(db.with_suffix(".db-shm").read_bytes(), bytes(32768))
+        self.assertTrue(all(not Path(row["destination"]).exists() for row in self.agy_manifest()))
+
+    def test_agy_failure_mid_move_rolls_back_in_reverse_order(self):
+        db, wal, shm, annotation, log = sources = self.agy_archive_fixture()
+        before = {src: src.read_bytes() for src in sources}
+        key = self.key("antigravity")
+        original_move = self.archive.move
+        restored = []
+
+        def move(src, dest):
+            if src == annotation:
+                raise PermissionError("injected sharing violation")
+            original_move(src, dest)
+            if dest.is_relative_to(self.home):
+                restored.append(dest)
+
+        with patch.object(self.archive, "move", side_effect=move):
+            with self.assertRaises(self.archive.Busy):
+                self.archive.archive(self.app, key)
+        self.assertEqual(restored, [shm, wal, db])
+        self.assertEqual({src: src.read_bytes() for src in sources}, before)
+        rows = self.agy_manifest()
+        self.assertEqual(
+            [Path(row["source"]) for row in rows if row["status"] == "rolled-back"], restored
+        )
+        self.assertTrue(all(not Path(row["destination"]).exists() for row in rows))
+        self.assertEqual(self.lib.paths[key], log)
+        self.assertFalse(self.lib.archived)
+        self.assertFalse(self.audit.read_bytes())
+        self.assertFalse(self.queue.archiving)
+
+    def test_agy_rollback_preserves_both_copies_if_original_path_is_reoccupied(self):
+        db, wal, shm, annotation, log = self.agy_archive_fixture()
+        before = {src: src.read_bytes() for src in (db, wal, shm)}
+        original_move = self.archive.move
+
+        def move(src, dest):
+            if src == annotation:
+                with db.open("xb") as stream:
+                    stream.write(b"new database")
+                raise PermissionError("injected sharing violation")
+            original_move(src, dest)
+
+        with patch.object(self.archive, "move", side_effect=move):
+            with self.assertRaisesRegex(OSError, "回滚未完成"):
+                self.archive.archive(self.app, self.key("antigravity"))
+        self.assertEqual(db.read_bytes(), b"new database")
+        incomplete = {
+            Path(row["source"]): Path(row["destination"])
+            for row in self.agy_manifest()
+            if row["status"] == "incomplete"
+        }
+        self.assertEqual({src: incomplete[src].read_bytes() for src in before}, before)
+        self.assertFalse(wal.exists() or shm.exists())
+        self.assertTrue(annotation.is_file() and log.is_file())
+        self.assertFalse(self.audit.read_bytes())
+        self.assertFalse(self.queue.archiving)
+
+    def test_agy_failure_after_rename_also_restores_that_file(self):
+        sources = self.agy_archive_fixture()
+        db = sources[0]
+        before = db.read_bytes()
+        original_sync = self.archive.sync_directory
+        failed = False
+
+        def sync(path):
+            nonlocal failed
+            if path == db.parent and not failed:
+                self.assertFalse(db.exists())
+                failed = True
+                raise OSError(errno.EIO, "injected sync failure after rename")
+            original_sync(path)
+
+        with patch.object(self.archive, "sync_directory", side_effect=sync):
+            with self.assertRaises(OSError):
+                self.archive.archive(self.app, self.key("antigravity"))
+        self.assertTrue(failed)
+        self.assertEqual(db.read_bytes(), before)
+        self.assertTrue(all(src.is_file() for src in sources))
+        rows = self.agy_manifest()
+        self.assertIn(db, [Path(row["source"]) for row in rows if row["status"] == "rolled-back"])
+        self.assertTrue(all(not Path(row["destination"]).exists() for row in rows))
 
     def test_cross_filesystem_rename_does_not_fall_back_to_copy_and_remove(self):
         path = self.codex()

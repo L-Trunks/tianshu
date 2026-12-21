@@ -4,12 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="theme-color" content="#09090B"><title>天枢 · Tianshu</title>
-<link rel="icon" type="image/svg+xml" href="/icon.svg?v=9-tianshu"><link rel="apple-touch-icon" href="/icon-192.png?v=9-tianshu"><link rel="manifest" href="/manifest.webmanifest?v=9-tianshu">
-<link rel="stylesheet" href="/app.css?v=9-tianshu"><script defer src="/app.js?v=9-tianshu"></script>
+<link rel="icon" type="image/svg+xml" href="/icon.svg?v=12-tianshu"><link rel="apple-touch-icon" href="/icon-192.png?v=12-tianshu"><link rel="manifest" href="/manifest.webmanifest?v=12-tianshu">
+<link rel="stylesheet" href="/app.css?v=12-tianshu"><script defer src="/app.js?v=12-tianshu"></script>
 </head>
 <body>
 <section id="lock" hidden>
-  <form id="login"><img src="/icon.svg?v=9-tianshu" width="76" height="76" alt=""><h1>天枢</h1><p>Tianshu</p>
+  <form id="login"><img src="/icon.svg?v=12-tianshu" width="76" height="76" alt=""><h1>天枢</h1><p>Tianshu</p>
     <label class="digits" id="digits"><input id="pin" type="password" autocomplete="one-time-code" aria-label="六位解锁码" inputmode="numeric" maxlength="6" required><span></span><span></span><span></span><span></span><span></span><span></span></label>
     <p role="alert" id="bad">输入 6 位解锁码</p>
   </form>
@@ -17,7 +17,7 @@
 <div id="app" hidden>
   <section id="home">
     <header class="glass">
-      <div class="brand bar"><img src="/icon.svg?v=9-tianshu" width="34" height="34" alt=""><strong>天枢</strong><span class="grow" id="hostname"></span><button id="theme" aria-label="切换主题"></button><button id="logout" data-icon="lock" aria-label="锁定"></button></div>
+      <div class="brand bar"><img src="/icon.svg?v=12-tianshu" width="34" height="34" alt=""><strong>天枢</strong><span class="grow" id="hostname"></span><button id="bell" data-icon="bell" aria-label="通知中心" aria-haspopup="dialog" hidden><span id="bellBadge" hidden></span></button><button id="theme" aria-label="切换主题"></button><button id="logout" data-icon="lock" aria-label="锁定"></button></div>
       <details id="host"><summary id="stats">正在连接主机…</summary><div id="metrics"></div></details>
     </header>
     <main>
@@ -83,6 +83,60 @@
     </footer>
   </section>
 </div>
+<aside id="inboxBanner" class="glass bar" role="status" hidden>
+  <i class="event-symbol"></i><div class="grow"><strong></strong><p></p></div>
+  <button id="bannerGo">查看</button><button id="bannerHide" data-icon="close" aria-label="关闭通知提示"></button>
+</aside>
+<dialog id="inbox" aria-labelledby="inboxTitle">
+  <div class="sheethead bar">
+    <button id="inboxBack" aria-label="返回通知" data-icon="back" hidden></button>
+    <h2 id="inboxTitle">通知中心</h2><span class="grow" id="inboxCount"></span>
+    <button id="inboxMute" aria-label="免打扰" title="免打扰" data-icon="quiet" aria-pressed="false"></button>
+    <button id="inboxSettings" aria-label="通知设置" title="通知设置" data-icon="gear"></button>
+    <button id="inboxClose" aria-label="关闭通知中心" data-icon="close" autofocus></button>
+  </div>
+  <div id="inboxMain">
+    <div class="bar" id="trayGuide" hidden>
+      <i data-icon="bell"></i><div class="grow"><strong id="trayTitle">开启系统通知栏提醒</strong><p id="trayHint"></p></div>
+      <button type="button" id="trayEnable" class="primary">开启</button>
+    </div>
+    <div class="rail" id="inboxFilters" role="group" aria-label="筛选通知"></div>
+    <div class="bar inbox-tools">
+      <button id="inboxReadAll" data-icon="allRead">全部已读</button>
+      <button id="inboxClear">清空已读</button>
+    </div>
+    <div id="inboxList"></div>
+    <div id="inboxEmpty" hidden><i data-icon="bell"></i><p></p></div>
+  </div>
+  <form id="inboxForm" hidden autocomplete="off">
+    <div id="inboxMaster"></div>
+    <fieldset><legend>接收哪些通知</legend><div id="inboxTypes"></div></fieldset>
+    <fieldset><legend>免打扰</legend><div id="inboxQuiet"></div>
+      <div class="fields" id="inboxHours"><label>开始<input name="dnd_start" type="time" required></label><label>结束<input name="dnd_end" type="time" required></label></div>
+      <div id="inboxUrgent"></div><p>按主机本地时间静音，记录仍保留在通知中心。</p>
+    </fieldset>
+    <fieldset><legend>当前设备</legend>
+      <p id="inboxPermission"></p>
+      <div id="inboxDevice"></div>
+      <p>以上开关仅对本设备生效，切换即保存。后台推送会使用浏览器厂商的推送服务，锁屏可能显示摘要。</p>
+      <div id="inboxFeedback"></div>
+      <p id="inboxChannelState"></p>
+    </fieldset>
+    <fieldset><legend>外部通道</legend><div id="inboxWebhook"></div>
+      <p id="webhookState"></p>
+      <div id="webhookFields" hidden>
+        <label>服务<select name="webhook_kind"><option value="generic">通用 JSON</option><option value="bark">Bark</option><option value="feishu">飞书</option><option value="wecom">企业微信</option><option value="dingtalk">钉钉</option><option value="ntfy">ntfy</option></select></label>
+        <label>Webhook 地址<input name="webhook_url" type="password" autocomplete="new-password" placeholder="https://…" spellcheck="false"></label>
+        <label>访问令牌（选填）<input name="webhook_token" type="password" autocomplete="new-password" placeholder="留空不更改" spellcheck="false"></label>
+        <p>启用后会向该地址发送所选事件的标题和摘要。地址与令牌不回显，留空保留原值。</p>
+        <div id="webhookTypes"></div>
+        <button type="button" id="webhookTest">测试已保存通道</button>
+      </div>
+    </fieldset>
+    <div class="inbox-save glass"><button class="primary" id="inboxSave">保存通知设置</button></div>
+  </form>
+  <p id="inboxNotice" role="status" hidden></p>
+</dialog>
 <dialog id="deleteDialog" aria-labelledby="deleteTitle" aria-describedby="deleteSubject deleteEngine deleteDir deleteNote">
   <h2 id="deleteTitle">删除会话？</h2>
   <strong id="deleteSubject"></strong>

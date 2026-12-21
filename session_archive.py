@@ -20,6 +20,8 @@ ACTIVE = "会话正在运行或有未完成的排队消息，请稍后再试"
 CHANGED = "会话或归档路径已变化，请刷新后重试"
 UUID = re.compile(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
 RECENT_SECONDS = 15
+SQLITE_FILES = ("", "-wal", "-shm")
+FILE_BUSY = "会话文件被占用或无法确认空闲"
 
 
 class Busy(Exception):
@@ -56,7 +58,7 @@ def check_live(engine, sid, log, db):
             raise Busy(ACTIVE)
     elif engine == "antigravity":
         states = jobs.agy_states()
-        if states is None or str(states.get(sid, "")).lower() in ("active", "busy", "running"):
+        if not states or str(states.get(sid, "")).lower() != "idle":
             raise Busy(ACTIVE)
     else:
         probe = getattr(jobs, "session_active", None)
@@ -67,14 +69,19 @@ def check_live(engine, sid, log, db):
         raise Busy(ACTIVE)
 
 
-def check_database(db):
-    if db is not None:
-        for suffix in ("-wal", "-journal"):
-            try:
-                db.with_name(db.name + suffix).lstat()
-            except FileNotFoundError:
-                continue
+def check_database(db, remaining=None):
+    if db is None:
+        return
+    for suffix in (*SQLITE_FILES, "-journal"):
+        path = db.with_name(db.name + suffix)
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            info = None
+        if info is not None and (suffix == "-journal" or (suffix == "-wal" and info.st_size)):
             raise Busy("会话数据库仍有写入日志，请先退出会话")
+        if remaining is not None and (info is not None) != (path in remaining):
+            raise Busy(CHANGED)
 
 
 def validate(home, path, folder):
@@ -118,7 +125,8 @@ def targets(lib, key):
         if log != brain / ".system_generated/logs/transcript.jsonl":
             raise ValueError(INVALID)
         db = base / "conversations" / (sid + ".db")
-        paths = [(db, False), (base / "annotations" / (sid + ".pbtxt"), False), (brain, True)]
+        paths = [(db.with_name(db.name + suffix), False) for suffix in SQLITE_FILES]
+        paths.extend([(base / "annotations" / (sid + ".pbtxt"), False), (brain, True)])
     elif engine == "dsh" and log.suffix == ".zstd":
         if (
             not history.DSH_ID.fullmatch(sid)
@@ -157,7 +165,7 @@ def targets(lib, key):
 
 
 @contextmanager
-def locked_reader(path):
+def locked_reader(path, *, sqlite_file=False):
     if os.name == "nt":
         import msvcrt
         from ctypes import wintypes
@@ -177,7 +185,7 @@ def locked_reader(path):
         # Share delete for rename, and deny concurrent file-content access.
         handle = create(str(path), 0x80000000, 4, None, 3, 0x00200000, None)
         if handle == ctypes.c_void_p(-1).value:
-            raise Busy("会话文件被占用或无法确认空闲")
+            raise Busy(FILE_BUSY)
         try:
             fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
         except OSError:
@@ -189,11 +197,22 @@ def locked_reader(path):
     else:
         import fcntl
 
-        with history.open_log(path) as stream:
+        if sqlite_file:
+            # SQLite uses POSIX byte-range locks, which are independent of flock.
+            flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+            try:
+                reader = os.fdopen(os.open(path, flags), "rb", buffering=history.MB)
+            except OSError:
+                raise Busy(FILE_BUSY) from None
+        else:
+            reader = history.open_log(path)
+        with reader as stream:
             try:
                 fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if sqlite_file:
+                    fcntl.lockf(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
-                raise Busy("会话文件被占用或无法确认空闲") from None
+                raise Busy(FILE_BUSY) from None
             yield stream
 
 
@@ -211,7 +230,7 @@ def snapshot_mark(info):
     return (*history.file_mark(info), info.st_mode, info.st_nlink)
 
 
-def fingerprint(home, path, folder, locks, *, only_log=None):
+def fingerprint(home, path, folder, locks, *, only_log=None, sqlite_file=False):
     digest = hashlib.sha256()
     total = 0
     snapshot = {}
@@ -228,7 +247,7 @@ def fingerprint(home, path, folder, locks, *, only_log=None):
             raise ValueError("目录内含其他会话日志，不能整体移出")
         if time.time() - info.st_mtime < RECENT_SECONDS:
             raise Busy(ACTIVE)
-        stream = locks.enter_context(locked_reader(item))
+        stream = locks.enter_context(locked_reader(item, sqlite_file=sqlite_file))
         if snapshot_mark(os.fstat(stream.fileno())) != snapshot[relative]:
             raise Busy(CHANGED)
         digest.update(b"f" + str(info.st_size).encode() + b"\0")
@@ -354,6 +373,29 @@ def archive(app, key):
                 queue.archiving.discard((engine, sid))
 
 
+def rollback_agy(home, root, moved, journal):
+    reverse_moves = list(reversed(moved))
+    rows = [{**entry, "status": "incomplete"} for _, entry, _ in reverse_moves]
+    try:
+        if any(os.path.lexists(row["source"]) for row in rows):
+            raise FileExistsError("原路径已重新占用，不能覆盖")
+        for ((src, folder), entry, stamp), row in zip(reverse_moves, rows):
+            dest = Path(entry["destination"])
+            info = validate(root, dest, folder)
+            # Preserve concurrent changes to the moved file, but never restore a replacement.
+            if (info.st_ino, info.st_dev) != stamp[Path(".")][2:4]:
+                raise ValueError(CHANGED)
+            validate(home, src.parent, True)
+            move(dest, src)
+            sync_directory(dest.parent)
+            sync_directory(src.parent)
+            row["status"] = "rolled-back"
+    except (OSError, ValueError) as exc:
+        raise OSError("回滚未完成，请核对恢复清单") from exc
+    finally:
+        write_entries(journal, rows)
+
+
 def execute(app, key, engine, sid, log, db, paths):
     import jobs
 
@@ -366,7 +408,14 @@ def execute(app, key, engine, sid, log, db, paths):
     with ExitStack() as locks:
         leases = [locks.enter_context(ExitStack()) for _ in paths]
         snapshots = [
-            fingerprint(lib.home, src, folder, lease, only_log=log if engine == "dsh" else None)
+            fingerprint(
+                lib.home,
+                src,
+                folder,
+                lease,
+                only_log=log if engine == "dsh" else None,
+                sqlite_file=db is not None and src.parent == db.parent,
+            )
             for (src, folder), lease in zip(paths, leases)
         ]
         check_live(engine, sid, log, db)
@@ -404,51 +453,68 @@ def execute(app, key, engine, sid, log, db, paths):
                 raise Busy(CHANGED)
             for (src, folder), (_, _, stamp) in zip(paths, snapshots):
                 assert_snapshot(lib.home, src, folder, stamp)
-            for (src, folder), entry, (_, _, stamp), lease in zip(paths, plan, snapshots, leases):
-                dest = Path(entry["destination"])
-                try:
-                    check_database(db)
-                    assert_snapshot(lib.home, src, folder, stamp)
-                    validate(trash, dest.parent, True)
-                    # Windows refuses directory renames while any child handle is open.
-                    if os.name == "nt" and folder:
-                        lease.close()
-                    move(src, dest)
-                    if os.path.lexists(src):
-                        raise Busy(CHANGED)
-                    assert_snapshot(root, dest, folder, stamp, moved=True)
-                    sync_directory(src.parent)
-                    sync_directory(dest.parent)
-                except OSError as exc:
-                    write_entries(journal, [{**entry, "status": "incomplete"}])
-                    if exc.errno == errno.EXDEV:
-                        raise ValueError("归档目录与会话不在同一文件系统，无法无损移出") from None
-                    if isinstance(exc, PermissionError) or exc.errno in (
-                        errno.EBUSY,
-                        errno.EEXIST,
-                        errno.ENOENT,
-                    ):
-                        raise Busy(CHANGED) from None
-                    raise
-                except (Busy, ValueError):
-                    write_entries(journal, [{**entry, "status": "incomplete"}])
-                    raise
-                write_entries(journal, [{**entry, "status": "ok"}])
+            moved = []
+            remaining = {src for src, _ in paths} if db is not None else None
+            try:
+                for target, entry, (_, _, stamp), lease in zip(paths, plan, snapshots, leases):
+                    src, folder = target
+                    dest = Path(entry["destination"])
+                    try:
+                        assert_snapshot(lib.home, src, folder, stamp)
+                        validate(trash, dest.parent, True)
+                        # Windows refuses directory renames while any child handle is open.
+                        if os.name == "nt" and folder:
+                            lease.close()
+                        check_database(db, remaining)
+                        move(src, dest)
+                        if remaining is not None:
+                            moved.append((target, entry, stamp))
+                            remaining.remove(src)
+                        if os.path.lexists(src):
+                            raise Busy(CHANGED)
+                        assert_snapshot(root, dest, folder, stamp, moved=True)
+                        sync_directory(src.parent)
+                        sync_directory(dest.parent)
+                    except (OSError, Busy, ValueError) as exc:
+                        write_entries(journal, [{**entry, "status": "incomplete"}])
+                        if isinstance(exc, OSError):
+                            if exc.errno == errno.EXDEV:
+                                raise ValueError("归档目录与会话不在同一文件系统，无法无损移出") from None
+                            if isinstance(exc, PermissionError) or exc.errno in (
+                                errno.EBUSY,
+                                errno.EEXIST,
+                                errno.ENOENT,
+                            ):
+                                raise Busy(CHANGED) from None
+                        raise
+                    if remaining is None:
+                        write_entries(journal, [{**entry, "status": "ok"}])
+                if remaining is not None:
+                    for (src, folder), entry, stamp in moved:
+                        if os.path.lexists(src):
+                            raise Busy(CHANGED)
+                        assert_snapshot(root, Path(entry["destination"]), folder, stamp, moved=True)
+                    check_database(db, remaining)
+                    write_entries(journal, ({**entry, "status": "ok"} for entry in plan))
+                with getattr(jobs, "LOG_LOCK", nullcontext()):
+                    write_entries(
+                        audit,
+                        [
+                            dict(
+                                type="session-archive",
+                                status="ok",
+                                at=time.time(),
+                                engine=engine,
+                                sessionRef=ref,
+                                count=len(plan),
+                            )
+                        ],
+                    )
+            except Exception:
+                if moved:
+                    rollback_agy(lib.home, root, moved, journal)
+                raise
             lib.archived.add(ref)
             lib.forget(key)
             history.cached_page.cache_clear()
-            with getattr(jobs, "LOG_LOCK", nullcontext()):
-                write_entries(
-                    audit,
-                    [
-                        dict(
-                            type="session-archive",
-                            status="ok",
-                            at=time.time(),
-                            engine=engine,
-                            sessionRef=ref,
-                            count=len(plan),
-                        )
-                    ],
-                )
     return dict(ok=True, key=key, sid=sid, archived=len(plan), archive_dir=str(root))

@@ -18,6 +18,11 @@ auth.json
 config.json
 polish.json
 titles.json
+notifications.json
+notification_settings.json
+notification.key
+push_subscriptions.json
+vapid.json
 test-runs/
 relay/
 trash/

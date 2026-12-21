@@ -9,6 +9,8 @@ import psutil
 
 import config
 import commands
+import notifications
+import notification_channels
 import jobs
 import history
 import media
@@ -18,6 +20,8 @@ import polish
 import session_archive
 import engines
 
+VERSION = "12-tianshu"
+LOCAL_API = {"/api/notifications/emit", "/api/relay/file", "/api/relay/text"}
 WEB = Path(__file__).resolve().parent / "web"
 LIFE = 2592000
 ASSETS = {
@@ -99,9 +103,12 @@ class App:
         self.relay = relay.Relay(base / "relay", settings.trash_dir)
         self.studio = polish.Studio(base, settings.trash_dir, (self.auth["token"], self.auth["sign"]))
         self.speech_ready = False
-        self.queue = jobs.Queue(base, self.lib)
+        self.notifications = notifications.Notifications(base, tuple(self.auth.values()))
+        self.notifications.library = self.lib
+        self.queue = jobs.Queue(base, self.lib, notifications=self.notifications)
         self.commands = commands.Commands(self)
         self.agents = None
+        self.agents_at = 0
         self.agy = {}
         self.stats = {}
         self.page_slots = threading.BoundedSemaphore(3)
@@ -142,6 +149,7 @@ class App:
                     cpu=psutil.cpu_percent(), ram=psutil.virtual_memory().percent, **gpu_stats()
                 )
                 self.agents = jobs.agents()
+                self.agents_at = time.monotonic()
                 self.agy = self.lib.agy = jobs.agy_sessions()
             except Exception:
                 logging.exception("monitor")
@@ -190,6 +198,25 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False
 
+    def __init__(self, *args, **kwargs):
+        self.closing = threading.Event()
+        self.app = None
+        super().__init__(*args, **kwargs)
+
+    def stop_streams(self):
+        self.closing.set()
+        if self.app:
+            with self.app.notifications.condition:
+                self.app.notifications.condition.notify_all()
+
+    def shutdown(self):
+        self.stop_streams()
+        super().shutdown()
+
+    def server_close(self):
+        self.stop_streams()
+        super().server_close()
+
     def get_request(self):
         s, a = super().get_request()
         s.settimeout(18)
@@ -208,15 +235,26 @@ DICTATION = {
 }
 
 
-def local_client(peer, host, port, headers, token):
-    # Tailscale Serve also connects from loopback. Reject proxy and browser traffic.
-    if peer != "127.0.0.1" or host != f"127.0.0.1:{port}" or not token:
+def direct_loopback(peer, host, port, headers):
+    # A local reverse proxy shares the loopback address, but is not a local script.
+    if peer != "127.0.0.1" or host != f"127.0.0.1:{port}":
         return False
-    if any(
-        k.lower().startswith(("x-forwarded-", "tailscale-", "sec-fetch-"))
-        or k.lower() in ("origin", "forwarded", "referer", "cookie", "via", "x-real-ip")
-        for k in headers
-    ):
+    prefixes = ("x-forwarded-", "tailscale-", "sec-", "proxy-", "cf-", "x-original-", "x-proxy-")
+    excluded = {
+        "origin",
+        "forwarded",
+        "referer",
+        "cookie",
+        "via",
+        "x-real-ip",
+        "true-client-ip",
+        "x-client-ip",
+    }
+    return not any(k.lower().startswith(prefixes) or k.lower() in excluded for k in headers)
+
+
+def local_client(peer, host, port, headers, token):
+    if not token or not direct_loopback(peer, host, port, headers):
         return False
     supplied = headers.get("X-Hub-Token", "")
     return supplied.isascii() and hmac.compare_digest(token, supplied)
@@ -256,7 +294,15 @@ class Handler(BaseHTTPRequestHandler):
     def error(self, code, msg):
         self.reply({"error": msg}, code)
         # Windows may reset the socket if a rejected POST's body arrives after close.
-        if code in (401, 403) and self.command == "POST" and self.path in ("/api/sessions/delete", "/api/command"):
+        if (
+            code in (401, 403)
+            and self.command == "POST"
+            and (
+                self.path in LOCAL_API
+                or self.path in ("/api/sessions/delete", "/api/command")
+                or self.path.startswith("/api/notifications/")
+            )
+        ):
             size = self.headers.get("Content-Length", "")
             if re.fullmatch("[0-9]{1,4}", size) and 0 < int(size) <= 1024:
                 self.connection.settimeout(0.2)
@@ -305,7 +351,12 @@ class Handler(BaseHTTPRequestHandler):
         origin = ("https://" if secure else "http://") + host
         url = urlsplit(self.path)
         path = url.path
-        local = False
+        local = (
+            post
+            and path in LOCAL_API
+            and self.server.server_address[0] == "127.0.0.1"
+            and direct_loopback(self.client_address[0], host, port, self.headers)
+        )
         if "X-Hub-Token" in self.headers:
             local = (
                 path in DICTATION
@@ -330,11 +381,25 @@ class Handler(BaseHTTPRequestHandler):
             peer = self.headers.get("X-Forwarded-For", peer).split(",")[-1].strip()[:64]
         is_relay = path == "/api/relay" or path.startswith("/api/relay/")
         command_route = path in ("/api/commands", "/api/command")
-        if is_relay or command_route or path in DICTATION or path in ("/api/media", "/api/sessions/delete"):
+        is_notice = path == "/api/notifications" or path.startswith("/api/notifications/")
+        if (
+            is_relay
+            or is_notice
+            or command_route
+            or path in DICTATION
+            or path in ("/api/media", "/api/sessions/delete")
+        ):
             if not local and not app.valid(self.headers.get("Cookie", ""), host):
                 return self.error(401, "请先解锁")
             if not local and self.headers.get("Sec-Fetch-Site") != "same-origin":
                 return self.error(403, "须通过同源页面访问")
+            if is_notice:
+                try:
+                    return app.notifications.route(self, path, q, post, local=local)
+                except (ConnectionError, TimeoutError):
+                    raise
+                except relay.STORAGE_ERRORS:
+                    return self.error(503, "通知存储或密钥暂不可用，请检查主机配置")
             if command_route:
                 if path == "/api/commands" and not post:
                     if set(q) - {"engine"} or len(q.get("engine", ["claude"])) != 1:
@@ -360,7 +425,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.error(403, "须通过同源页面访问")
                 return self.delete_session(url.query)
             if is_relay:
-                return app.relay.route(self, path, q, post)
+                return app.relay.route(self, path, q, post, local=local)
             if path in DICTATION:
                 try:
                     peer = str(ipaddress.ip_address(peer))
@@ -442,9 +507,12 @@ class Handler(BaseHTTPRequestHandler):
                         "max_concurrent": app.queue.max_concurrent,
                         "hostname": socket.gethostname(),
                         "engines": engines.discover(app.lib),
+                        "version": VERSION,
                         "capabilities": [
+                            "notifications",
+                            *(["host-toast"] if notification_channels.DESKTOP_AVAILABLE else []),
                             *(["transcribe"] if app.speech_ready else []),
-                            *(["clipboard"] if os.name == "nt" else []),
+                            *(["clipboard"] if relay.clipboard is not None else []),
                             *(["hotkey"] if getattr(app.studio, "helper", None) is not None else []),
                             "media",
                             "relay",
@@ -712,7 +780,7 @@ class Handler(BaseHTTPRequestHandler):
             self.headers_for(200, "text/event-stream; charset=utf-8", extra={"X-Accel-Buffering": "no"})
             self.wfile.write(b"retry: 1800\n\n")
             tick = time.monotonic()
-            while True:
+            while not self.server.closing.is_set():
                 pos = f.tell()
                 line = f.readline()
                 if line.endswith(b"\n"):
@@ -758,7 +826,7 @@ def main():
         for target in (app.lib.loop, app.monitor):
             threading.Thread(target=target, daemon=True).start()
         helper = None
-        if os.name == "nt" and settings.host in ("127.0.0.1", "localhost"):
+        if relay.clipboard is not None and settings.host in ("127.0.0.1", "localhost"):
             import hotkey
 
             helper = app.studio.helper = hotkey.Helper(

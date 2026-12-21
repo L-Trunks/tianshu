@@ -721,6 +721,8 @@ class Task:
         self.closing = None
         self.failure = ""
         self.tail = ""
+        self.notice_first = self.notice_tail = self.notice_error = ""
+        self.attention = self.notice_ended = False
 
     def input(self, text):
         with self.lock:
@@ -780,6 +782,11 @@ class Task:
 
     def emit(self, row):
         append(self.file, {**row, "at": time.time()})
+        if getattr(self.owner, "notifications", None):
+            try:
+                self.owner.notifications.observe(self, row)
+            except Exception:
+                logging.warning("通知信号识别失败")
 
     def output(self, value):
         if value and value["type"] == "text":
@@ -962,7 +969,8 @@ class Task:
 
 
 class Queue:
-    def __init__(self, data_dir=None, lib=None, *, base=None):
+    def __init__(self, data_dir=None, lib=None, notifications=None, *, base=None):
+        self.notifications = notifications
         if data_dir is not None and base is not None:
             raise TypeError("请只指定一个任务数据目录")
         base = self.base = Path(data_dir if data_dir is not None else base)
@@ -1023,6 +1031,7 @@ class Queue:
                 self.tasks[file.stem] = task
                 if meta["status"] not in DONE:
                     task.status("interrupted")
+                    self.notify_finish(task)
                 task.finished.set()
         # An intent recovered from disk always needs a fresh user dispatch.
         for rid, source in unresolved.items():
@@ -1347,6 +1356,7 @@ class Queue:
     def finish(self, task, ok, fields):
         with self.lock, task.lock:
             status = "stopped" if task.cancelled else "succeeded" if ok else "failed"
+            interrupted = bool(task.replacement)
             if task.replacement:
                 task.pending.insert(0, task.replacement)
                 task.replacement = None
@@ -1356,6 +1366,14 @@ class Queue:
                 self._hold(task, "上轮未成功，已保留消息，未自动发送")
             self._handoff(task)
             task.status(status, **fields)
+        self.notify_finish(task, interrupted)
+
+    def notify_finish(self, task, interrupted=False):
+        if self.notifications:
+            try:
+                self.notifications.finished(task, interrupted)
+            except Exception:
+                logging.warning("通知写入失败，任务结果不受影响")
 
     def snapshot(self):
         with self.lock:

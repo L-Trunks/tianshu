@@ -11,16 +11,20 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote, unquote
 
-if os.name == "nt":
-    import pywintypes
-    import win32clipboard as clipboard
-    import win32con
-    import win32file
-    from PIL import Image
-
 import media
 
-STORAGE_ERRORS = (OSError, pywintypes.error) if os.name == "nt" else (OSError,)
+clipboard = None
+STORAGE_ERRORS = (OSError,)
+if os.name == "nt":
+    try:
+        import pywintypes
+        import win32con
+        from PIL import Image
+        import win32clipboard as clipboard
+    except ImportError:
+        pass
+    else:
+        STORAGE_ERRORS += (pywintypes.error,)
 MAX_FILE = 200 * 1024**2
 MAX_TEXT = 500 * 1024
 CHUNK = 64 * 1024
@@ -50,7 +54,8 @@ def directory(path):
         if not part.exists():
             part.mkdir(exist_ok=True)
         if (
-            getattr(part.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            part.is_symlink()
+            or getattr(part.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
             or not part.is_dir()
         ):
             raise PermissionError("中转目录禁止链接")
@@ -65,7 +70,7 @@ def move_unique(src, directory_path):
 
 @contextmanager
 def opened_clipboard():
-    if os.name != "nt":
+    if clipboard is None:
         raise ValueError("主机不支持剪贴板")
     for attempt in range(5):
         try:
@@ -84,7 +89,7 @@ def opened_clipboard():
 
 
 def clipboard_status():
-    if os.name != "nt":
+    if clipboard is None:
         return dict(available=False, text=False, image=False)
     try:
         return dict(
@@ -171,8 +176,8 @@ class Relay:
                     pass
                 directory(self.trash / "索引历史")
                 backup = self.trash / "索引历史" / f"items-{datetime.now():%H%M%S%f}-{uuid.uuid4().hex}.json"
-                if os.name == "nt":
-                    win32file.ReplaceFile(str(tmp), str(self.index), str(backup), 0, None, None)
+                if media.win32file is not None:
+                    media.win32file.ReplaceFile(str(tmp), str(self.index), str(backup), 0, None, None)
                 else:
                     self.index.rename(backup)
                     try:
@@ -236,7 +241,7 @@ class Relay:
                 move_unique(path, self.trash)
             raise
 
-    def upload(self, name, incoming, length):
+    def upload(self, name, incoming, length, *, source="设备"):
         if length > MAX_FILE:
             raise TooLarge("单文件上限 200 MiB")
         if length < 0:
@@ -251,7 +256,7 @@ class Relay:
                 target.write(buf)
                 left -= len(buf)
 
-        return self._store(name, "设备", "file", copy)
+        return self._store(name, source, "file", copy)
 
     def text(self, value, source="设备", to_host=False):
         if not isinstance(value, str) or not value.strip() or "\x00" in value:
@@ -344,7 +349,8 @@ class Relay:
             stream.close()
             raise
 
-    def route(self, h, path, query, post):
+    def route(self, h, path, query, post, *, local=False):
+        source = "电脑" if local else "设备"
         try:
             if not post:
                 if path == "/api/relay":
@@ -373,7 +379,7 @@ class Relay:
                 if not self.slots.acquire(blocking=False):
                     return h.error(429, "同时上传过多，请稍后重试")
                 try:
-                    row = self.upload(unquote(names[0], errors="strict"), h.rfile, length)
+                    row = self.upload(unquote(names[0], errors="strict"), h.rfile, length, source=source)
                 finally:
                     self.slots.release()
                 return h.reply(row, 201)
@@ -385,7 +391,11 @@ class Relay:
             if not isinstance(d, dict):
                 raise ValueError("请求格式错误")
             if path == "/api/relay/text":
-                return h.reply(self.text(d.get("text"), to_host=d.get("to_host") is True), 201)
+                if local and d.get("to_host") is True:
+                    return h.error(403, "写入电脑剪贴板需要登录")
+                return h.reply(
+                    self.text(d.get("text"), source=source, to_host=d.get("to_host") is True), 201
+                )
             if path == "/api/relay/host-pull":
                 return h.reply(self.host_pull(), 201)
             if path == "/api/relay/host-push":

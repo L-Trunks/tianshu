@@ -1,3 +1,4 @@
+import codecs
 import hashlib
 import io
 import json
@@ -193,6 +194,10 @@ def title(s):
         if v and not re.search(r"<(?:command|user_request|pasted_content)|" + CONTINUED, v, re.I):
             return v[:80]
     return ""
+
+
+def explicit_title(value):
+    return " ".join(clean(value).split())[:80]
 
 
 def timeline(rows):
@@ -532,10 +537,15 @@ def codex_titles(home):
         try:
             with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as conn:
                 conn.execute("PRAGMA query_only=ON")
-                for sid, value in conn.execute(
-                    "SELECT id, substr(title,1,512) FROM threads WHERE title IS NOT NULL"
-                ):
-                    if name := title(value):
+                columns = {row[1] for row in conn.execute("PRAGMA table_info(threads)")}
+                if "name" in columns and "title" in columns:
+                    value_expr = "COALESCE(NULLIF(name, ''), title)"
+                elif "name" in columns:
+                    value_expr = "name"
+                else:
+                    value_expr = "title"
+                for sid, value in conn.execute(f"SELECT id, substr({value_expr}, 1, 512) FROM threads"):
+                    if name := explicit_title(value):
                         names[sid] = name
         except sqlite3.Error:
             pass
@@ -546,7 +556,7 @@ def codex_titles(home):
                 for line in f:
                     try:
                         item = json.loads(line)
-                        name = title(item.get("thread_name") or item.get("title"))
+                        name = explicit_title(item.get("thread_name") or item.get("title"))
                         if name:
                             names[item["id"]] = name
                     except (ValueError, KeyError, TypeError, AttributeError):
@@ -556,17 +566,86 @@ def codex_titles(home):
     return names
 
 
+ANNOTATION_LIMIT = 65536
+_PB_TOKEN = re.compile(r'''\s+|\#[^\r\n]*|"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|\w+|.''')
+_PB_ESCAPE = re.compile(rb'''\\(?:[abfnrtv\\?'"]|[0-7]{1,3}|x[0-9a-fA-F]{1,2}|.)''')
+
+
+def annotation_field(text):
+    # Quoted strings and comments are opaque, and only the top-level title is editable.
+    nesting = []
+    closing = {"{": "}", "<": ">", "[": "]"}
+    field = None
+    state = previous = ""
+    for match in _PB_TOKEN.finditer(text):
+        token = match[0]
+        if token.isspace() or token.startswith("#"):
+            continue
+        if token in ('"', "'"):
+            raise ValueError("标注字符串不完整")
+        if state == "colon":
+            if token != ":":
+                raise ValueError("标题格式异常")
+            state = "value"
+        elif state == "value":
+            if token[0] not in ('"', "'"):
+                raise ValueError("标题不是字符串")
+            annotation_value(token)
+            field = match
+            state = "end"
+        elif state == "end" and token[0] in ('"', "'"):
+            raise ValueError("不覆盖拼接字符串")
+        elif not nesting and token == "title" and previous != ":":
+            if field is not None:
+                raise ValueError("重复的标题字段")
+            state = "colon"
+        else:
+            state = ""
+            if token in closing:
+                nesting.append(closing[token])
+            elif token in closing.values() and (not nesting or nesting.pop() != token):
+                raise ValueError("标注结构异常")
+        previous = token
+    if nesting or state in ("colon", "value"):
+        raise ValueError("标注不完整")
+    return field
+
+
+def annotation_value(token):
+    try:
+        value = json.loads(token)
+    except ValueError:
+        # Protobuf also permits single quotes and UTF-8 byte escapes.
+        def unescape(match):
+            escape = match[0]
+            code = escape[1:2]
+            if code in b"01234567":
+                return bytes([int(escape[1:], 8)])
+            if code == b"x" and len(escape) > 2:
+                return bytes([int(escape[2:], 16)])
+            if code == b"?":
+                return code
+            if code in b"abfnrtv\\'\"":
+                return codecs.escape_decode(escape)[0]
+            raise ValueError("标题转义格式异常")
+
+        return _PB_ESCAPE.sub(unescape, token[1:-1].encode("utf8")).decode("utf8")
+    value.encode("utf8")
+    return value
+
+
 def annotation_title(home, sid):
     path = home / ".gemini/antigravity-cli/annotations" / f"{sid}.pbtxt"
-    if safe_file(home, path):
-        try:
-            with open_log(path) as f:
-                text = f.read(65536).decode("utf-8-sig", errors="replace")
-                match = re.search(r'(?:^|\s)title\s*:\s*("(?:[^"\\]|\\.)*")', text)
-            if match:
-                return title(json.loads(match[1]))
-        except (ValueError, OSError):
-            pass
+    try:
+        checked_stat(home, path)
+        with open_log(path) as f:
+            raw = f.read(ANNOTATION_LIMIT + 1)
+        if len(raw) <= ANNOTATION_LIMIT:
+            field = annotation_field(raw.decode("utf-8-sig"))
+            if field is not None:
+                return explicit_title(annotation_value(field[0]))
+    except (ValueError, OSError):
+        pass
     return ""
 
 
@@ -577,7 +656,7 @@ def claude_index(home, folder):
             if path.stat().st_size <= LIMIT:
                 rows = read_json(path)["entries"]
                 return {
-                    r["sessionId"]: title(r.get("customTitle")) or title(r.get("summary"))
+                    r["sessionId"]: explicit_title(r.get("customTitle")) or title(r.get("summary"))
                     for r in rows
                     if isinstance(r, dict) and r.get("sessionId")
                 }
@@ -881,7 +960,7 @@ class Library:
                     x["cwd"] = o.get("cwd") or p.get("cwd") or ""
                 if e == "claude" and o.get("sessionId", sid) == sid:
                     if t == "custom-title":
-                        explicit = title(o.get("customTitle")) or explicit
+                        explicit = explicit_title(o.get("customTitle")) or explicit
                     elif t in ("ai-title", "agent-name", "summary"):
                         field = {"ai-title": "aiTitle", "agent-name": "agentName", "summary": "summary"}[t]
                         generated = title(o.get(field) or o.get("title")) or generated

@@ -3,11 +3,15 @@ import re
 import stat
 from pathlib import Path
 
+win32file = None
 if os.name == "nt":
-    import msvcrt
-    import pywintypes
-    import win32con
-    import win32file
+    try:
+        import msvcrt
+        import pywintypes
+        import win32con
+        import win32file
+    except ImportError:
+        pass
 
 import jobs
 
@@ -81,6 +85,9 @@ def open_regular(path):
     # Validate and stream the very same handle, even if the path changes between checks.
     if os.name != "nt":
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    elif win32file is None:
+        # Retain the identity and link checks below even on a minimal Windows install.
+        fd = os.open(path, os.O_RDONLY | os.O_BINARY)
     else:
         try:
             handle = win32file.CreateFile(

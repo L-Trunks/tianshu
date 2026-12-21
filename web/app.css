@@ -287,3 +287,76 @@ nav:has(#studio:not([hidden])){max-width:640px}
 .command-card p{white-space:pre-wrap;max-height:38dvh;overflow:auto;overflow-wrap:anywhere}
 .command-card a{display:inline-flex;align-items:center;color:var(--heading);gap:6px;min-height:44px;margin-bottom:-6px;text-underline-offset:4px}
 @media(min-width:700px){#commandMenu button{grid-template-columns:185px 1fr auto;padding-inline:14px}}
+
+#bell{position:relative}
+#bellBadge{position:absolute;top:0;left:23px;min-width:19px;padding-inline:4px;border:2px solid var(--bg);border-radius:20px;line-height:16px;font-size:12px;font-weight:650;background:#D93245;color:#fff}
+#inbox{width:min(100%,570px);height:min(86dvh,760px);max-height:calc(100dvh - env(safe-area-inset-top) - 14px);overflow-y:auto;padding-inline:var(--gutter);scroll-padding-block:70px 90px}
+#inbox[open]{animation:sheetIn .24s cubic-bezier(.2,.8,.22,1)}
+#inbox[open].leaving{animation:sheetOut .18s ease-in forwards}
+#inbox .sheethead{gap:3px;margin-right:-9px}
+#inboxTitle{font-size:20px;font-weight:630;letter-spacing:-.02em}
+#inboxCount{font-size:13px;color:var(--sub);padding-left:5px}
+#inboxBack{margin-left:-10px}
+#inboxMute[aria-pressed=true]{background:var(--control)}
+#trayGuide{gap:10px;padding:10px 12px;margin:2px 0 10px;background:var(--layer);border:1px solid var(--edge);border-radius:15px}
+#trayGuide i{color:var(--sub);display:flex;flex:none}
+#trayTitle{font-size:14px;font-weight:600;line-height:1.45}
+#trayHint{color:var(--sub);font-size:12px;line-height:1.5;margin-top:2px}
+#trayEnable{min-height:40px;flex:none;padding-inline:15px;font-size:14px}
+#inboxFilters{padding-block:0 4px;gap:4px;flex-wrap:nowrap}
+#inboxFilters button{padding:0 8px;flex:1 0 auto}
+.inbox-tools{padding-block:2px 5px;gap:2px;color:var(--sub);border-bottom:1px solid var(--edge)}
+.inbox-tools button,.event-actions button{font-size:13px;padding-inline:6px;gap:5px}
+.inbox-tools svg,.event-actions svg{width:16px;height:16px}
+.inbox-tools button:disabled{cursor:default}
+.event-row{position:relative;border-bottom:1px solid var(--edge);padding:0 0 2px}
+.event-main{display:flex;align-items:flex-start;width:100%;text-align:left;gap:12px;padding:16px 0 0;border-radius:0;flex-direction:row;justify-content:flex-start}
+.event-main:hover:not(:disabled,.primary){background:none}
+.event-main:active{transform:scale(.99)}
+.event-symbol{width:36px;height:36px;position:relative;border-radius:50%;background:var(--layer);display:inline-grid;place-items:center;color:var(--sub);flex:none}
+.event-symbol svg{width:19px;height:19px}
+.event-symbol::after{content:'';width:8px;height:8px;border-radius:50%;position:absolute;bottom:0;right:0;background:var(--muted);box-shadow:0 0 0 2px var(--card)}
+.event-symbol.success::after{background:var(--good)}.event-symbol.warning::after{background:#E49A3A}.event-symbol.error::after{background:var(--bad)}
+.event-main strong,#inboxBanner strong{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:540;font-size:15px;line-height:1.45;color:var(--sub)}
+.event-row.unread strong,#inboxBanner strong{font-weight:640;color:var(--heading)}
+.event-main .bar{gap:6px}
+.unread .event-main .bar:before{content:'';flex:none;background:var(--accent);width:6px;height:6px;border-radius:50%}
+.event-main time{font-size:12px;color:var(--sub);flex:none}
+.event-main p,#inboxBanner p{margin-top:4px;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;line-height:1.55;font-size:14px;color:var(--sub);overflow-wrap:anywhere;white-space:normal}
+.event-row.unread p{color:var(--fg)}
+.event-actions{margin-left:48px;color:var(--sub);font-size:12px;gap:3px}
+.event-actions .grow{display:flex;align-items:center;gap:6px;overflow:hidden;white-space:nowrap}
+.event-actions span span{overflow:hidden;text-overflow:ellipsis}
+.event-actions b{font-weight:530;flex:none}
+.event-actions button{height:40px;min-height:40px}
+#inboxList:empty{display:none}
+#inboxEmpty{text-align:center;color:var(--sub);font-size:14px;padding:12dvh 0}
+#inboxEmpty svg{width:32px;height:32px;margin-bottom:14px}
+#inboxForm fieldset{padding:19px 0 16px;border:none;border-top:1px solid var(--edge);margin:0}
+#inboxForm legend{padding:0;float:left;width:100%;margin-bottom:7px;font-size:16px;font-weight:620;color:var(--heading)}
+#inboxForm legend+*{clear:both}
+#inboxForm p{font-size:13px;line-height:1.6;color:var(--sub);margin:5px 0}
+#inboxMaster{margin-bottom:10px}
+.inbox-option{color:var(--fg);display:flex;align-items:center;justify-content:space-between;gap:15px;min-height:47px;cursor:pointer;font-size:15px}
+.inbox-option input{flex:none;height:25px;min-height:25px;width:43px;margin:0;appearance:none;-webkit-appearance:none;background:var(--control);border:1px solid var(--focus);border-radius:18px;padding:2px;cursor:pointer}
+.inbox-option input:before{display:block;content:'';width:19px;height:19px;border-radius:50%;background:var(--sub);transition:transform .18s ease-out}
+.inbox-option input:checked{background:var(--accent)}
+.inbox-option input:checked:before{background:var(--on);transform:translateX(18px)}
+.inbox-option input:disabled{opacity:.44;cursor:not-allowed}
+#inboxHours{margin:4px 0 10px}#inboxHours input{max-width:100%}
+#webhookFields>label{margin:12px 0}
+#webhookTypes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 10px}
+#webhookTypes label{font-size:14px}
+#webhookTest{width:100%;background:var(--layer);margin-top:10px}
+.inbox-save{position:sticky;bottom:calc(-18px - var(--safe));padding-block:12px calc(14px + var(--safe));border-top:1px solid var(--edge)}
+#inboxSave{width:100%;min-height:48px}
+#inboxNotice{position:sticky;bottom:64px;max-width:95%;width:fit-content;padding:9px 14px;border-radius:12px;background:var(--fg);color:var(--bg);margin:-42px auto 0;z-index:2;pointer-events:none;font-size:14px}
+#inboxBanner{position:fixed;top:calc(env(safe-area-inset-top) + 12px);left:0;right:0;margin:auto;z-index:7;width:min(calc(100% - 24px),520px);border-radius:21px;gap:10px;box-shadow:0 14px 50px #0003,inset 0 1px 0 var(--edge);border:1px solid var(--focus);padding:14px 6px 14px 14px}
+#inboxBanner:not([hidden]){animation:bannerIn .3s cubic-bezier(.16,.84,.27,1.08)}
+#inboxBanner.leaving{pointer-events:none;animation:bannerOut .18s ease-in forwards}
+#inboxBanner p{font-size:13px;line-height:1.45;margin-top:3px}
+#bannerGo{font-weight:600;padding:0 7px}#bannerHide{margin-left:-10px;color:var(--sub)}#bannerHide svg{width:17px;height:17px}
+@keyframes bannerIn{from{opacity:0;transform:translateY(-28px) scale(.98)}}
+@keyframes bannerOut{to{opacity:0;transform:translateY(-24px) scale(.98)}}
+@media(max-width:370px){.brand .grow{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.brand strong{flex:none}.inbox-tools button{padding-inline:4px}.inbox-tools svg{display:none}#inboxFilters button{padding-inline:6px}#inboxBanner{gap:6px}}
+@media(min-width:700px){#inbox{padding-bottom:18px}#inbox[open]{animation-name:lightIn}#inbox[open].leaving{animation-name:lightOut}.inbox-save{bottom:-18px}.event-row{padding-block:3px}.event-main:hover strong{text-decoration:underline;text-underline-offset:3px}}

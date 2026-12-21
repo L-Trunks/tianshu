@@ -16,6 +16,8 @@ Run agents on your computer. Pick up the conversation on your phone.
 
 ![Obsidian dark and gallery light](assets/themes-compare.png)
 
+<img src="assets/notifications.png" width="350" alt="Notification center with completed, failed and pending tasks">
+
 <sub>Real UI · Fictional projects and device · Simulated agents and polishing results</sub>
 
 </div>
@@ -23,12 +25,13 @@ Run agents on your computer. Pick up the conversation on your phone.
 | From any device | What you can do |
 | --- | --- |
 | Conversations | Search projects, page through history and resume sessions |
-| Slash commands | Type `/` to autocomplete, rename a session, check status, switch models or invoke CLI skills |
+| Slash commands | Type `/` for suggestions. `/rename` tries native sync for Claude, Codex and AGY; DSH stays local |
 | Tasks | Review permissions and costs, follow SSE output and replay after reconnecting |
+| Notifications | Check completions, failures, interruptions and approvals. Opt into system tray alerts, Web Push and quiet hours |
 | Media | Open a lightbox, seek through video and download on demand |
 | Speech | Transcribe offline, add vocabulary and compare edits with the original |
-| Relay | Share text and files; sync the Windows clipboard on request |
-| Recovery | Archive sessions and relay items with a restore manifest |
+| Relay | Share text and files, upload from loopback scripts and sync the Windows clipboard on request |
+| Recovery | Keep restore manifests. Archive idle, unlocked AGY sessions with empty WAL and associated SHM; roll back failed moves |
 
 ### Agents · Only installed CLIs appear
 
@@ -56,7 +59,10 @@ python hub.py
 Open [127.0.0.1:8795](http://127.0.0.1:8795) and enter the `pin` from `~/.tianshu/auth.json`. The working directory is the default workspace; change it with `--root`. Install and sign into each CLI separately.
 
 <details>
-<summary>Remote access, configuration, voice and recovery</summary>
+<summary>Remote access, notifications, relay, voice and recovery</summary>
+
+- Local scripts can POST directly to `127.0.0.1:port` without login: `/api/notifications/emit` (JSON `title`), `/api/relay/text` (JSON `text`), `/api/relay/file` (raw body + URL-encoded `X-File-Name`). Trust local processes only. Proxies must preserve the original Host and forwarding headers.
+- Enable system notifications from the bell on HTTPS or localhost. Lock screens may show previews. Web Push uses `cryptography`; optionally set `TIANSHU_VAPID_SUBJECT`. Webhooks use direct public HTTPS only. Windows uses DPAPI; on macOS/Linux protect the data directory and `notification.key`.
 
 - `--root`, `--host`, `--port`, `--domain`, `--data-dir` and `--trash-dir` override `TIANSHU_*` environment variables (e.g. `TIANSHU_DATA_DIR`), then lowercase snake_case fields in `~/.tianshu/config.json`.
 - For phones, point a private HTTPS proxy to the loopback port and set `--domain`. `--domain auto` looks up the Tailscale DNS name; it never configures Serve. Without a name, use the direct address.
