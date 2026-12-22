@@ -4,12 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="theme-color" content="#09090B"><title>天枢 · Tianshu</title>
-<link rel="icon" type="image/svg+xml" href="/icon.svg?v=13-tianshu"><link rel="apple-touch-icon" href="/icon-192.png?v=13-tianshu"><link rel="manifest" href="/manifest.webmanifest?v=13-tianshu">
-<link rel="stylesheet" href="/app.css?v=13-tianshu"><script defer src="/app.js?v=13-tianshu"></script>
+<link rel="icon" type="image/svg+xml" href="/icon.svg?v=14-tianshu"><link rel="apple-touch-icon" href="/icon-192.png?v=14-tianshu"><link rel="manifest" href="/manifest.webmanifest?v=14-tianshu">
+<link rel="stylesheet" href="/app.css?v=14-tianshu"><script defer src="/app.js?v=14-tianshu"></script>
 </head>
 <body>
 <section id="lock" hidden>
-  <form id="login"><img src="/icon.svg?v=13-tianshu" width="76" height="76" alt=""><h1>天枢</h1><p>Tianshu</p>
+  <form id="login"><img src="/icon.svg?v=14-tianshu" width="76" height="76" alt=""><h1>天枢</h1><p>Tianshu</p>
     <label class="digits" id="digits"><input id="pin" type="password" autocomplete="one-time-code" aria-label="六位解锁码" inputmode="numeric" maxlength="6" required><span></span><span></span><span></span><span></span><span></span><span></span></label>
     <p role="alert" id="bad">输入 6 位解锁码</p>
   </form>
@@ -17,7 +17,7 @@
 <div id="app" hidden>
   <section id="home">
     <header class="glass">
-      <div class="brand bar"><img src="/icon.svg?v=13-tianshu" width="34" height="34" alt=""><strong>天枢</strong><span class="grow" id="hostname"></span><button id="bell" data-icon="bell" aria-label="通知中心" aria-haspopup="dialog" hidden><span id="bellBadge" hidden></span></button><button id="theme" aria-label="切换主题"></button><button id="logout" data-icon="lock" aria-label="锁定"></button></div>
+      <div class="brand bar"><img src="/icon.svg?v=14-tianshu" width="34" height="34" alt=""><strong>天枢</strong><span class="grow" id="hostname"></span><button id="bell" data-icon="bell" aria-label="通知中心" aria-haspopup="dialog" hidden><span id="bellBadge" hidden></span></button><button id="theme" aria-label="切换主题"></button><button id="logout" data-icon="lock" aria-label="锁定"></button></div>
       <details id="host"><summary id="stats">正在连接主机…</summary><div id="metrics"></div></details>
     </header>
     <main>
@@ -29,7 +29,7 @@
           <div class="grow"><strong id="studioHint">点按录音</strong><p id="studioPrivacy"></p></div>
           <select id="studioProvider" aria-label="本次润色引擎"></select>
         </div>
-        <div class="voice-status bar" id="studioTextVoice" hidden><span class="grow" role="status"></span><button type="button" hidden>取消</button></div>
+        <div class="voice-status bar" id="studioTextVoice" hidden><i class="voice-meter" aria-hidden="true" hidden></i><span class="grow" role="status"></span><button type="button" hidden>取消</button><button id="studioTextRetry" class="voice-retry" type="button" hidden>重试转写</button></div>
         <div class="rail" id="studioStyles" role="group" aria-label="本次润色风格"></div>
         <div class="dict-editor">
           <div class="bar"><button id="compareDone" aria-pressed="true" disabled>润色后</button><button id="compareRaw" aria-pressed="false" disabled>原文</button><div class="grow"></div><button id="studioClear" aria-label="清空编辑框" data-icon="close"></button></div>
@@ -77,7 +77,7 @@
         <button id="settings" class="bar"><i data-icon="gear"></i><span id="strategy"></span><span id="project"></span></button>
         <div id="quick" class="rail" hidden></div>
         <div class="bar inputbar"><button id="expand" data-icon="spark" aria-label="快捷短语"></button><textarea id="reply" aria-autocomplete="list" aria-controls="commandMenu" aria-haspopup="listbox" rows="1" placeholder="继续对话…" aria-label="继续对话" maxlength="30000"></textarea><button id="replyMic" type="button" class="mic" data-icon="mic" aria-label="语音输入" hidden></button><button id="go" class="primary" data-icon="up" aria-label="发送并确认本次路由、权限与费用" aria-describedby="sendHint"></button></div>
-        <div class="voice-status bar" id="replyVoice" hidden><span class="grow" role="status"></span><button type="button" hidden>取消</button><button id="replyRestore" class="restore" type="button" hidden>还原原文</button></div>
+        <div class="voice-status bar" id="replyVoice" hidden><i class="voice-meter" aria-hidden="true" hidden></i><span class="grow" role="status"></span><button type="button" hidden>取消</button><button id="replyRetry" class="voice-retry" type="button" hidden>重试转写</button><button id="replyRestore" class="restore" type="button" hidden>还原原文</button></div>
         <div id="sendHint" hidden>点发送即确认本次路由、权限与费用</div>
       </div>
     </footer>
@@ -163,7 +163,7 @@
     <div id="writing">
       <label for="prompt">任务内容</label>
       <div class="prompt-box"><textarea id="prompt" rows="4" maxlength="30000" placeholder="输入任务内容…"></textarea><button id="promptMic" type="button" class="mic" data-icon="mic" aria-label="任务语音输入" hidden></button></div>
-      <div class="voice-status bar" id="promptVoice" hidden><span class="grow" role="status"></span><button type="button" hidden>取消</button><button id="promptRestore" class="restore" type="button" hidden>还原原文</button></div>
+      <div class="voice-status bar" id="promptVoice" hidden><i class="voice-meter" aria-hidden="true" hidden></i><span class="grow" role="status"></span><button type="button" hidden>取消</button><button id="promptRetry" class="voice-retry" type="button" hidden>重试转写</button><button id="promptRestore" class="restore" type="button" hidden>还原原文</button></div>
       <div class="rail" id="shortcuts"></div>
     </div>
     <p id="warning"></p><p id="sendError" role="alert"></p>

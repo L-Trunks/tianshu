@@ -20,7 +20,7 @@ import polish
 import session_archive
 import engines
 
-VERSION = "13-tianshu"
+VERSION = "14-tianshu"
 LOCAL_API = {"/api/notifications/emit", "/api/relay/file", "/api/relay/text"}
 WEB = Path(__file__).resolve().parent / "web"
 LIFE = 2592000
@@ -636,8 +636,6 @@ class Handler(BaseHTTPRequestHandler):
         if not post or path == "/api/dictation":
             return self.error(405, "不支持该请求方式")
         if path == "/api/transcribe":
-            if not app.speech_ready:
-                return self.error(503, "主机未启用离线语音")
             if set(q) - {"style", "provider", "source", "save", "polish"} or any(
                 len(v) != 1 for v in q.values()
             ):
@@ -647,8 +645,12 @@ class Handler(BaseHTTPRequestHandler):
                 if opts.get(key, "0") not in ("0", "1"):
                     return self.error(400, "请用 0 或 1 设置开关")
             opts["save"] = opts.get("save") == "1"
-            enabled = opts.pop("polish", "0") == "1"
-            return self.voice(studio.options(opts, "web"), enabled, peer, bool(q))
+            flag = opts.pop("polish", None)
+            options = studio.options(opts, "web")
+            enabled = options["source"] == "web" and studio.settings["auto_polish"]
+            if flag is not None:
+                enabled = flag == "1"
+            return self.voice(options, enabled, peer, bool(q))
         lengths = self.headers.get_all("Content-Length", [])
         if (
             len(lengths) != 1
@@ -675,7 +677,7 @@ class Handler(BaseHTTPRequestHandler):
         self.audit_voice("polish", body, 200, body["polish_seconds"])
         return self.reply(body)
 
-    def audit_voice(self, event, row, status, seconds, extended=True):
+    def audit_voice(self, event, row, status, seconds, extended=True, stats=None):
         fields = (
             {k: row.get(k) for k in ("style", "provider", "degraded", "asr_seconds", "polish_seconds")}
             if extended
@@ -692,6 +694,7 @@ class Handler(BaseHTTPRequestHandler):
                     chars=len(row.get("raw", "")),
                     device=row.get("device"),
                     **fields,
+                    **(stats or {}),
                 ),
             )
         except OSError:
@@ -699,49 +702,78 @@ class Handler(BaseHTTPRequestHandler):
 
     def voice(self, options, enabled, peer, extended):
         app = self.server.app
+        started = time.monotonic()
+        mime = self.headers.get_content_type()
+        stats = dict(
+            audio_bytes=0,
+            mime=mime if mime in speech.MIMES else "unsupported",
+            pcm_bytes=0,
+            reason="ok",
+        )
+
+        def reject(code, reason, message):
+            stats["reason"] = reason
+            self.audit_voice("transcribe", {}, code, time.monotonic() - started, extended, stats)
+            return self.error(code, message)
+
+        if not app.speech_ready:
+            return reject(503, "unavailable", "主机未启用离线语音")
         lengths = self.headers.get_all("Content-Length", [])
         if (
             len(lengths) != 1
             or not re.fullmatch(r"[0-9]{1,12}", lengths[0])
             or "Transfer-Encoding" in self.headers
         ):
-            return self.error(400, "请提供有效的音频长度")
+            return reject(400, "invalid_length", "请提供有效的音频长度")
         length = int(lengths[0])
         if length > speech.MAX_BYTES:
-            return self.error(413, "录音过大，请分段录制（最多 15 MiB）")
+            return reject(413, "oversize", "录音过大，请分段录制（最多 15 MiB）")
         if not length:
-            return self.error(400, "录音为空，请重新录制")
-        if self.headers.get_content_type() not in speech.MIMES:
-            return self.error(415, "不支持此录音格式")
+            return reject(400, "empty_upload", "录音为空，请重新录制")
+        if mime not in speech.MIMES:
+            return reject(415, "unsupported_mime", "不支持此录音格式")
         if not app.voice_slots.acquire(blocking=False):
-            return self.error(429, "转写繁忙，请稍后重试")
-        started = time.monotonic()
-        text = ""
-        device = None
+            return reject(429, "busy", "转写繁忙，请稍后重试")
         status = 503
         try:
             data = self.rfile.read(length)
+            stats["audio_bytes"] = len(data)
             if len(data) != length:
-                raise speech.InvalidAudio("录音上传不完整，请重试")
-            text, device = speech.transcribe(data, with_device=True)
+                raise speech.InvalidAudio("录音上传不完整，请重试", "incomplete_upload")
+            text, device = speech.transcribe(data, with_device=True, stats=stats)
             status = 200
         except speech.InvalidAudio as exc:
+            stats["reason"] = exc.reason
             status, body = 422, {"error": str(exc)}
-        except (OSError, RuntimeError, subprocess.SubprocessError):
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            if not stats["audio_bytes"]:
+                stats["reason"] = "upload_error"
+            elif stats["pcm_bytes"]:
+                stats["reason"] = "asr_error"
+            elif isinstance(exc, subprocess.TimeoutExpired):
+                stats["reason"] = "decode_timeout"
+            else:
+                stats["reason"] = "decode_error"
             body = {"error": "主机离线语音引擎不可用，请稍后重试"}
         finally:
             app.voice_slots.release()
         if status == 200:
-            body = app.studio.process(
-                text,
-                device=device,
-                peer=peer,
-                enabled=enabled,
-                asr_seconds=round(time.monotonic() - started, 3),
-                **options,
-            )
-        self.audit_voice("transcribe", body, status, time.monotonic() - started, extended)
-        self.reply(body if extended or status != 200 else {"text": text}, status)
+            try:
+                body = app.studio.process(
+                    text,
+                    device=device,
+                    peer=peer,
+                    enabled=enabled,
+                    asr_seconds=round(time.monotonic() - started, 3),
+                    **options,
+                )
+                if body["degraded"]:
+                    stats["reason"] = "polish_degraded"
+            except ValueError as exc:
+                stats["reason"] = "text_rejected"
+                status, body = 400, {"error": str(exc)}
+        self.audit_voice("transcribe", body, status, time.monotonic() - started, extended, stats)
+        self.reply(body if extended or status != 200 else {"text": body["text"]}, status)
 
     def serve_media(self, query):
         paths = query.get("path", [])

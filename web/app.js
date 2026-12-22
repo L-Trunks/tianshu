@@ -259,8 +259,8 @@ function chooseStyle(id){
 }
 function studioControls(){
   const busy=studioBusy||voice?.id==='studioText',empty=!editor.value.trim();
-  $('studioTextMic').disabled=studioBusy||!dictSettings||!!(voice&&voice.recorder?.state!=='recording');
-  $('studioHint').textContent=voice?.id==='studioText'?(voice.recorder?.state==='recording'?'点按停止':'处理中…'):hasVoice?'点按录音':'文字润色';
+  $('studioTextMic').disabled=studioBusy||!dictSettings||!!(voice&&!voice.recording);
+  $('studioHint').textContent=voice?.id==='studioText'?(voice.recording?'点按停止':'处理中…'):hasVoice?'点按录音':'文字润色';
   for(const b of [$('studioProvider'),...$('studioStyles').children,$('saveStudio')])b.disabled=!!busy||!dictSettings;
   for(const id of ['studioClear','studioCopy','studioPush','studioTask','polishText'])$(id).disabled=empty||!!busy;
   $('polishText').disabled ||= !dictSettings;
@@ -273,7 +273,7 @@ function studioControls(){
 function studioDraft(row){
   dictDraft=row?{raw:row.raw,polished:row.text||row.polished||row.raw}:null;
   dictSide='polished';editor.value=dictDraft?.polished||'';
-  $('studioState').textContent=!row?'':(row.degraded?'润色暂不可用，已保留原文':`${dictNames[row.style]||row.style} · ${providerNames[row.provider]||row.provider} · ${Number(row.polish_seconds||0).toFixed(2)} 秒`);
+  $('studioState').textContent=!row?'':(row.degraded?'润色暂不可用，已保留原文':`已润色 · ${dictNames[row.style]||row.style} · ${providerNames[row.provider]||row.provider} · ${Number(row.polish_seconds||0).toFixed(2)} 秒`);
   if(row?.warning)$('studioState').textContent+=' · '+row.warning;
   studioControls();if(row)enter(editor);
 }
@@ -416,7 +416,8 @@ async function monitor(){
   canDelete=capabilities.includes('session-delete');readerDelete();
   studioEnabled=capabilities.includes('polish');show('studio',studioEnabled);
   relayEnabled=capabilities.includes('relay');show('relay',relayEnabled);
-  hasVoice=capabilities.includes('transcribe')&&!!navigator.mediaDevices?.getUserMedia&&!!window.MediaRecorder;
+  hasVoice=capabilities.includes('transcribe')&&!!navigator.mediaDevices?.getUserMedia&&
+    !!(window.AudioContext||window.webkitAudioContext||window.MediaRecorder);
   for(const id of ['replyMic','promptMic','studioTextMic'])show(id,hasVoice);
   hasClipboard=capabilities.includes('clipboard');
   $('hostname').textContent=s.hostname;
@@ -447,7 +448,7 @@ const identity=(engine,sid)=>`${engine}:${sid}`;
 const sameSession=(x,j)=>x.engine===j.engine && !!x.sid && x.sid===jobSid(j) && !(j.fork&&!j.session);
 function closeThread(){
   closeCommands(true);$('dock').style.removeProperty('--keyboard-gap');
-  cancelVoice();voiceStatus('reply','');$('lightbox').close();
+  cancelVoice();dropRecording();voiceStatus('reply','');$('lightbox').close();
   version++;pageSeq++;syncSeq++;checking++;listSeq++;
   clearTimeout(indexTimer);stream?.close();stream=null;cursor='';job=null;current=null;
   historyRows=[];turns=[];historyKey='';before=0;pending='';plan=null;
@@ -1197,118 +1198,228 @@ function connect(t){
 }
 $('stop').onclick=run(async()=>{if(active(job)&&confirm('停止本次任务及其子进程？'))await api('stop',{id:job.id})});
 
+let retryRecording=null;
+const voiceStyles={structured:'清晰结构',light:'轻度润色',formal:'正式表达',intent:'专为构建',raw:'原文'};
+const voiceProviders={openai:'OpenAI',ark:'豆包 Ark',deepseek:'DeepSeek',ollama:'Ollama'};
 function voiceStatus(id,text,cancellable=false){
   const bar=$(id+'Voice');bar.hidden=!text;
   if(id!=='studioText'){const b=$(id+'Restore');b.hidden=true;b.onclick=null}
-  bar.querySelector('span').textContent=text;
+  const status=bar.querySelector('span');if(status.textContent!==text)status.textContent=text;
   const cancel=bar.querySelector('button');cancel.hidden=!cancellable;
   cancel.textContent=voice?.submitted?'停止等待':'取消';
+  show(id+'Retry',retryRecording?.id===id);
+  const meter=bar.querySelector('.voice-meter');meter.hidden=!(voice?.id===id&&voice.recording&&voice.processor);
+  if(!meter.hidden)meter.style.setProperty('--level',String(Math.min(1,Math.sqrt(voice.level)*2.5)));
 }
-function voiceResult(v,n,at,result){
-  const detail=result.degraded?'润色不可用 · 已插入原文':`${v.styleName} · ${v.providerName(result.provider)}`;
-  voiceStatus(v.id,result.warning?detail+' · '+result.warning:detail);
+function voiceResult(id,n,at,result){
+  const style=voiceStyles[result.style]||result.style,provider=voiceProviders[result.provider]||result.provider;
+  const detail=result.degraded?'润色不可用 · 已插入原文':!provider?'仅转写 · 未润色':`已润色 · ${style} · ${provider}`;
+  voiceStatus(id,result.warning?detail+' · '+result.warning:detail);
   if(!result.raw||result.raw===result.text||result.degraded)return;
-  const b=$(v.id+'Restore'),inserted=n.value;b.hidden=false;
+  const b=$(id+'Restore'),inserted=n.value;b.hidden=false;
   b.onclick=()=>{
-    if(n.value!==inserted||n.value.length-result.text.length+result.raw.length>n.maxLength){voiceStatus(v.id,'请在语修历史查看原文');return}
+    if(n.value!==inserted||n.value.length-result.text.length+result.raw.length>n.maxLength){voiceStatus(id,'请在语修历史查看原文');return}
     n.setRangeText(result.raw,at,at+result.text.length,'end');n.dispatchEvent(new Event('input',{bubbles:true}));n.focus();
   };
 }
+function dropRecording(id){
+  if(!retryRecording||id&&retryRecording.id!==id)return;
+  const previous=retryRecording.id;retryRecording=null;voiceStatus(previous,'');
+}
 function releaseMic(v){
-  clearInterval(v.timer);v.stream?.getTracks().forEach(track=>track.stop());
+  clearInterval(v.timer);clearTimeout(v.stopTimer);
+  if(v.processor){v.processor.onaudioprocess=null;v.processor.disconnect();v.source.disconnect()}
+  if(v.ctx&&v.ctx.state!=='closed')v.ctx.close().catch(()=>{});
+  v.ctx=v.processor=v.source=null;
+  if(v.track)v.track.onmute=v.track.onunmute=v.track.onended=null;
+  v.stream?.getTracks().forEach(track=>track.stop());v.stream=v.track=null;
+  if(v.recorder){
+    v.recorder.ondataavailable=v.recorder.onstop=v.recorder.onerror=null;
+    if(v.recorder.state!=='inactive')try{v.recorder.stop()}catch{}
+    v.recorder=null;
+  }
 }
 function cancelVoice(message=''){
   const v=voice;if(!v)return;
-  voice=null;v.abort.abort();clearTimeout(v.timeout);
-  if(v.recorder?.state==='recording')v.recorder.stop();
-  releaseMic(v);v.parts.length=0;v.button.replaceChildren(icon('mic'));
-  v.button.classList.remove('recording');v.button.setAttribute('aria-label','语音输入');v.button.disabled=false;
-  if(v.id==='studioText'){v.button.setAttribute('aria-label','开始录音');studioControls()}
+  voice=null;v.abort.abort();clearTimeout(v.timeout);releaseMic(v);
+  v.parts.length=v.chunks.length=0;v.clips=null;v.button.replaceChildren(icon('mic'));
+  v.button.classList.remove('recording');v.button.setAttribute('aria-label',v.label);v.button.disabled=false;
+  if(v.id==='studioText')studioControls();
   voiceStatus(v.id,message);$('submit').disabled=sending;$('expand').disabled=sending;grow();
 }
 function elapsed(start){
   const n=Math.floor((Date.now()-start)/1000);
   return `${String(Math.floor(n/60)).padStart(2,'0')}:${String(n%60).padStart(2,'0')}`;
 }
-async function finishVoice(v){
-  releaseMic(v);if(voice!==v)return;
-  v.button.disabled=true;v.button.classList.remove('recording');
-  if(v.id==='studioText')studioControls();
-  v.submitted=true;
-  voiceStatus(v.id,v.polish?'已提交转写与润色，停止等待不会撤回':'主机离线转写中…',true);
+function encodeWav(chunks,sampleRate){
+  const frames=chunks.reduce((n,c)=>n+c.length,0),ratio=sampleRate/16000;
+  const count=Math.min(120*16000,Math.floor(frames/ratio)),buffer=new ArrayBuffer(44+count*2),out=new DataView(buffer);
+  const tag=(offset,text)=>{for(let i=0;i<text.length;i++)out.setUint8(offset+i,text.charCodeAt(i))};
+  tag(0,'RIFF');out.setUint32(4,36+count*2,true);tag(8,'WAVEfmt ');out.setUint32(16,16,true);
+  out.setUint16(20,1,true);out.setUint16(22,1,true);out.setUint32(24,16000,true);out.setUint32(28,32000,true);
+  out.setUint16(32,2,true);out.setUint16(34,16,true);tag(36,'data');out.setUint32(40,count*2,true);
+  // Integrate across fractional sample boundaries without concatenating the captured PCM.
+  let c=0,j=0,pos=0;
+  for(let i=0;i<count;i++){
+    const end=(i+1)*ratio;let sum=0;
+    while(pos<end&&c<chunks.length){
+      const next=Math.min(Math.floor(pos)+1,end);sum+=chunks[c][j]*(next-pos);pos=next;
+      if(Number.isInteger(next)&&++j===chunks[c].length){c++;j=0}
+    }
+    const sample=Math.max(-1,Math.min(1,sum/ratio));out.setInt16(44+i*2,Math.round(sample*(sample<0?32768:32767)),true);
+  }
+  return new Blob([buffer],{type:'audio/wav'});
+}
+function capturePCM(v){
+  const ctx=v.ctx;if(!ctx)return;
   try{
-    const blob=new Blob(v.parts,{type:v.recorder.mimeType||v.parts[0]?.type||'application/octet-stream'});
-    if(!blob.size)throw Error('没有录到声音，请重试');
-    if(blob.size>VOICE_LIMIT)throw Error('录音超过 15 MiB，请缩短后重试');
+    v.rate=ctx.sampleRate;v.source=ctx.createMediaStreamSource(v.stream);
+    const processor=ctx.createScriptProcessor(1024,1,1);
+    processor.onaudioprocess=e=>{
+      if(voice!==v||!v.recording)return;
+      const data=e.inputBuffer.getChannelData(0);let power=0;
+      for(const x of data)power+=x*x;
+      v.level=Math.sqrt(power/data.length);v.lastPCM=Date.now();
+      if(v.level>0.001)v.lastSignal=v.lastPCM;
+      if(v.frames<v.rate*120){v.chunks.push(data.slice());v.frames+=data.length}
+    };
+    v.source.connect(processor);processor.connect(ctx.destination);v.processor=processor;
+  }catch{v.source?.disconnect();v.source=null}
+}
+function captureBackup(v){
+  if(!window.MediaRecorder)return;
+  const mimeType=['audio/webm;codecs=opus','audio/webm','audio/mp4','audio/ogg;codecs=opus'].find(t=>MediaRecorder.isTypeSupported?.(t));
+  for(const options of [{...(mimeType?{mimeType}:{}),audioBitsPerSecond:32000},{}]){
+    try{
+      const rec=v.recorder=new MediaRecorder(v.stream,options);
+      rec.ondataavailable=e=>{
+        if(voice!==v||v.recorder!==rec||!e.data.size||v.backupFull)return;
+        v.backupBytes+=e.data.size;
+        if(v.backupBytes>VOICE_LIMIT){v.backupFull=true;v.parts.length=0;return}
+        v.parts.push(e.data);v.lastPart=Date.now();
+      };
+      rec.onerror=()=>{if(voice===v&&v.recorder===rec){v.recorderBroken=true;if(!v.processor)stopRecording(v,true)}};
+      rec.onstop=()=>{
+        if(voice!==v||v.recorder!==rec||v.submitted)return;
+        if(v.recording&&v.processor&&v.track.readyState==='live'){v.recorderBroken=true;return}
+        if(v.recording)v.interrupted=true;
+        finishVoice(v);
+      };
+      rec.start(1000);return;
+    }catch{v.recorder=null}
+  }
+}
+function stopRecording(v,interrupted=false){
+  if(voice!==v||!v.recording)return;
+  v.recording=false;v.stopped=Date.now();v.interrupted=interrupted;v.button.disabled=true;clearInterval(v.timer);
+  if(v.recorder?.state==='recording'){
+    try{v.recorder.stop();v.stopTimer=setTimeout(()=>finishVoice(v),1500);return}catch{}
+  }
+  finishVoice(v);
+}
+function keepRecording(v,message,alternate=false){
+  if(alternate&&v.clips.length>1)v.clips.reverse();
+  retryRecording={id:v.id,clips:v.clips,query:v.query,cursor:v.cursor,before:v.before};
+  cancelVoice(message+' · 录音已保留');
+}
+function finishVoice(v){
+  if(voice!==v||v.submitted)return;
+  v.recording=false;
+  const type=v.recorder?.mimeType||v.parts[0]?.type||'application/octet-stream';
+  releaseMic(v);
+  const duration=v.frames/v.rate,seconds=((v.stopped||Date.now())-v.start)/1000;
+  const wav=duration>=.15&&v.lastSignal?encodeWav(v.chunks,v.rate):null;
+  const blob=v.parts.length?new Blob(v.parts,{type}):null;
+  const preferBackup=!v.recorderBroken&&seconds-duration>Math.max(.35,seconds*.08);
+  v.clips=(preferBackup?[blob,wav]:[wav,blob]).filter(x=>x&&x.size>0&&x.size<=VOICE_LIMIT);
+  v.parts.length=v.chunks.length=0;
+  if(!v.clips.length)return cancelVoice(v.backupFull?'录音超过 15 MiB，请分段录制':'未采集到有效音频，请检查麦克风');
+  if(v.interrupted)return keepRecording(v,'麦克风中断，可转写已录部分');
+  submitVoice(v);
+}
+async function submitVoice(v){
+  v.submitted=true;v.button.disabled=true;v.button.classList.remove('recording');
+  if(v.id==='studioText')studioControls();
+  voiceStatus(v.id,'主机转写中 · 停止等待不会撤回',true);
+  try{
     v.timeout=setTimeout(()=>v.abort.abort(),300000);
-    const response=await fetch('/api/transcribe'+(v.query||''),{method:'POST',body:blob,signal:v.abort.signal});
-    const result=await response.json();if(voice!==v)return;
+    const response=await fetch('/api/transcribe'+v.query,{method:'POST',body:v.clips[0],signal:v.abort.signal});
+    if(voice!==v)return;
     if(response.status===401){lock();return}
-    if(!response.ok||!result.text)throw Error(result.error||'未识别到语音，请重试');
+    const result=await response.json();if(voice!==v)return;
+    if(!response.ok||!result.text){keepRecording(v,result.error||'未识别到语音',response.status===422);return}
     if(v.id==='studioText'){cancelVoice();studioDraft(result);await refreshStudio();return}
     const n=$(v.id),at=n.value===v.before?v.cursor:n.selectionEnd;
-    if(n.value.length+result.text.length>n.maxLength)throw Error('文字超过输入上限，请分段口述');
+    if(n.value.length+result.text.length>n.maxLength){keepRecording(v,'输入框剩余空间不足，请先缩短文字');return}
     n.setRangeText(result.text,at,at,'end');cancelVoice();
     n.dispatchEvent(new Event('input',{bubbles:true}));n.focus();n.scrollTop=n.scrollHeight;
-    if(v.polish)voiceResult(v,n,at,result);
-  }catch(e){if(voice===v)cancelVoice(e.name==='AbortError'?'转写超时，请缩短录音后重试':e.message)}
+    voiceResult(v.id,n,at,result);
+  }catch(e){if(voice===v)keepRecording(v,e.name==='AbortError'?'转写超时':'转写失败，请检查网络')}
+}
+function startVoice(id){
+  const n=$(id),button=$(id+'Mic');
+  voice={id,button,label:button.getAttribute('aria-label'),cursor:n.selectionEnd,before:n.value,parts:[],chunks:[],frames:0,backupBytes:0,level:0,abort:new AbortController()};
+  $('submit').disabled=true;$('expand').disabled=true;grow();return voice;
+}
+function retryVoice(id){
+  if(voice||sending||retryRecording?.id!==id||id==='studioText'&&studioBusy)return;
+  const v=Object.assign(startVoice(id),retryRecording);retryRecording=null;submitVoice(v);
+}
+function recordingTick(v){
+  if(voice!==v||!v.recording)return;
+  const now=Date.now(),age=now-v.start;
+  if(age>=119000)return stopRecording(v);
+  const stalled=now-(v.lastPCM||v.start)>2000;
+  const noData=stalled&&now-(v.lastPart||v.start)>3000;
+  const quiet=now-(v.lastSignal||v.start)>2500;
+  const status=v.muted?'麦克风中断，请检查音频设备':noData?'未收到音频，请检查麦克风':v.processor&&!stalled?(quiet?'未检测到声音':'录音中'):'备用录音中';
+  const mode=v.settings?.auto_polish===false?'自动润色关':v.settings?`自动润色开 · ${voiceProviders[v.settings.provider]||v.settings.provider}`:'自动润色 · 按主机设置';
+  voiceStatus(v.id,`${status} ${elapsed(v.start)} · ${mode}`,true);
 }
 async function recordVoice(id){
   if(sending)return;
-  if(voice){
-    if(voice.id===id&&voice.recorder?.state==='recording')voice.recorder.stop();
-    return;
-  }
-  if(!navigator.mediaDevices?.getUserMedia||!window.MediaRecorder){voiceStatus(id,'请用支持录音的浏览器，通过 HTTPS 打开天枢');return}
-  const n=$(id),v={id,button:$(id+'Mic'),cursor:n.selectionEnd,before:n.value,parts:[],abort:new AbortController()};
-  voice=v;voiceStatus(id,'正在等待麦克风权限…',true);$('submit').disabled=true;$('expand').disabled=true;grow();
+  if(voice){if(voice.id===id)stopRecording(voice);return}
+  dropRecording();
+  if(!navigator.mediaDevices?.getUserMedia){voiceStatus(id,'请用支持录音的浏览器，通过 HTTPS 打开天枢');return}
+  const v=startVoice(id);voiceStatus(id,'正在等待麦克风权限…',true);
   try{
-    if(studioEnabled){
-      const studio=id==='studioText';
-      if(studio){
-        v.polish=true;studioControls();
-        v.query='?'+new URLSearchParams({...studioChoice(),source:'studio',save:1,polish:1});
-      }else{
-        voiceStatus(id,'正在读取语修设置…',true);
-        const {settings,styles,providers}=await api('dictation?settings=1');if(voice!==v)return;
-        const {provider,style,auto_polish}=settings;v.polish=auto_polish;v.provider=provider;
-        v.styleName=styles.find(x=>x.id===style)?.name||style;
-        v.providerName=k=>providers.find(x=>x.id===k)?.name||k;
-        v.query='?'+new URLSearchParams({provider,style,source:'web',save:1,polish:Number(auto_polish)});
-      }
+    const mic=navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
+    try{v.ctx=new (window.AudioContext||window.webkitAudioContext)();v.ctx.resume().catch(()=>{})}catch{}
+    if(id==='studioText'){
+      v.settings={...studioChoice(),auto_polish:true};studioControls();
+      v.query='?'+new URLSearchParams({...studioChoice(),source:'studio',save:1,polish:1});
+    }else{
+      v.query='?source=web&save=1';
+      api('dictation?settings=1').then(({settings})=>{
+        if(voice!==v||v.submitted)return;
+        v.settings=settings;
+        v.query='?'+new URLSearchParams({source:'web',save:1,polish:Number(settings.auto_polish),style:settings.style,provider:settings.provider});
+        recordingTick(v);
+      }).catch(()=>{});
     }
-    v.stream=await navigator.mediaDevices.getUserMedia({audio:true});
+    v.stream=await mic;
     if(voice!==v){releaseMic(v);return}
-    const mimeType=['audio/webm;codecs=opus','audio/webm','audio/mp4','audio/ogg;codecs=opus'].find(t=>MediaRecorder.isTypeSupported?.(t));
-    const options=mimeType?{mimeType}:{};
-    function startRecorder(settings){
-      const rec=v.recorder=new MediaRecorder(v.stream,settings);
-      rec.ondataavailable=e=>{if(voice===v&&v.recorder===rec&&e.data.size)v.parts.push(e.data)};
-      rec.onerror=()=>{if(voice===v&&v.recorder===rec)cancelVoice('录音中断，请检查麦克风')};
-      rec.onstop=()=>{if(v.recorder===rec)finishVoice(v)};
-      rec.start();
-    }
-    try{startRecorder({...options,audioBitsPerSecond:32000})}
-    catch{startRecorder(options)}
-    const rec=v.recorder,start=Date.now();
+    v.track=v.stream.getAudioTracks()[0];
+    if(!v.track||v.track.readyState==='ended')return cancelVoice('麦克风连接中断，请重新选择设备');
+    v.muted=v.track.muted;
+    v.track.onmute=()=>{v.muted=true;recordingTick(v)};
+    v.track.onunmute=()=>{v.muted=false;recordingTick(v)};
+    v.track.onended=()=>stopRecording(v,true);
+    v.start=Date.now();v.recording=true;capturePCM(v);captureBackup(v);
+    if(!v.processor&&!v.recorder)return cancelVoice('浏览器无法启用录音，请切换浏览器重试');
     v.button.replaceChildren(icon('stop'));v.button.classList.add('recording');v.button.setAttribute('aria-label','停止并转写');
     if(id==='studioText')studioControls();
-    const tick=()=>{
-      if(voice!==v||rec.state!=='recording')return;
-      if(Date.now()-start>=119000){rec.stop();return}
-      const hint=v.polish&&v.styleName?v.styleName+(v.provider==='ollama'?' · 本机':' · 云端'):'再点停止并转写';
-      voiceStatus(id,`录音中 ${elapsed(start)} · ${hint}`,true);
-    };
-    tick();v.timer=setInterval(tick,500);
+    recordingTick(v);v.timer=setInterval(()=>recordingTick(v),200);
   }catch(e){if(voice===v)cancelVoice(e.name==='NotAllowedError'?'麦克风未授权，请在浏览器设置中允许录音':'无法启动录音，请检查麦克风或浏览器')}
 }
 for(const id of ['reply','prompt','studioText']){
-  if(id!=='studioText')$(id).addEventListener('input',()=>{if(!voice)voiceStatus(id,'')});
+  if(id!=='studioText')$(id).addEventListener('input',()=>{if(!voice&&retryRecording?.id!==id)voiceStatus(id,'')});
   $(id+'Mic').onclick=()=>recordVoice(id);
+  $(id+'Retry').onclick=()=>retryVoice(id);
   $(id+'Voice').querySelector('button').onclick=()=>cancelVoice();
 }
 $('prompt').addEventListener('input',()=>{const n=$('prompt');n.style.height='auto';n.style.height=n.scrollHeight+'px'});
-window.addEventListener('pagehide',()=>cancelVoice());
+window.addEventListener('pagehide',()=>{cancelVoice();dropRecording()});
 const reply=$('reply'),commandMenu=$('commandMenu'),commandCatalog=new Map();
 let commandsEnabled=false,commandSeq=0,commandIndex=0,closeTimer;
 function closeCommands(now=false){
@@ -1531,7 +1642,7 @@ $('go').onclick=run(async()=>{
     await dispatch(text);
   }finally{busy(false)}
 });
-$('close').onclick=()=>dismiss($('drawer'));$('drawer').onclose=()=>{cancelVoice();checking++;$('submit').disabled=false;dock()};
+$('close').onclick=()=>dismiss($('drawer'));$('drawer').onclose=()=>{cancelVoice();dropRecording('prompt');voiceStatus('prompt','');checking++;$('submit').disabled=false;dock()};
 $('send').onsubmit=async e=>{
   e.preventDefault();if(sending||voice||$('drawer').classList.contains('leaving'))return;
   if(!runners.includes(engine)){$('sendError').textContent='此引擎不可用，请重新选择';return}
@@ -1661,7 +1772,7 @@ const inbox=(()=>{
     const allowed=()=>enabled&&!$('app').hidden&&trayEnabled()&&
       (document.hidden||localStorage.hubForegroundNotify==='1'&&!sameThread(x));
     if(!allowed())return;
-    const icon='/icon-192.png?v=13-tianshu',tag='hub-'+x.id;
+    const icon='/icon-192.png?v=14-tianshu',tag='hub-'+x.id;
     const options={body:x.body,tag,icon,badge:icon,data:{id:x.id},renotify:true,
       timestamp:Math.round((x.created_at||Date.now()/1000)*1000),
       requireInteraction:x.severity==='error'||x.category==='attention'};

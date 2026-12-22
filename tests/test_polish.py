@@ -292,8 +292,9 @@ class SpeechAndHotkeyTests(IsolatedCase):
         with patch.object(speech.shutil, "which", return_value="mock-ffmpeg"), patch.object(
             speech.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, b"")
         ):
-            with self.assertRaises(speech.InvalidAudio):
+            with self.assertLogs("speech", level="WARNING") as logs, self.assertRaises(speech.InvalidAudio):
                 speech.transcribe(b"not audio")
+            self.assertIn("empty_pcm", logs.output[0])
 
     def test_speech_retries_cuda_failure_on_offline_cpu_worker(self):
         speech = self.module("speech")

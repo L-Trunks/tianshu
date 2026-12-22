@@ -27,7 +27,9 @@ _idle_timer = None
 
 
 class InvalidAudio(ValueError):
-    pass
+    def __init__(self, message, reason="no_speech"):
+        super().__init__(message)
+        self.reason = reason
 
 
 def _python():
@@ -59,9 +61,89 @@ def available():
     return result.returncode == 0
 
 
-def decode(data):
+def _boxes(data, start, end):
+    while start < end:
+        if end - start < 8:
+            raise ValueError
+        size, kind = struct.unpack_from(">I4s", data, start)
+        header = 8
+        if size == 1:
+            if end - start < 16:
+                raise ValueError
+            size = struct.unpack_from(">Q", data, start + 8)[0]
+            header = 16
+        elif size == 0:
+            size = end - start
+        if size < header or size > end - start:
+            raise ValueError
+        yield kind, start, start + header, start + size
+        start += size
+
+
+def _streamable_mp4(data):
+    # A pipe cannot rewind to mdat after reading moov. Relocate only ordinary, nonfragmented MP4.
+    if data[4:8] != b"ftyp":
+        return data
+    try:
+        media = movie = None
+        for kind, start, body, end in _boxes(data, 0, len(data)):
+            if kind == b"moof":
+                return data
+            if kind == b"mdat":
+                if media is not None:
+                    return data
+                media = start, body, end
+            elif kind == b"moov":
+                if not media or movie or data[start : start + 4] == bytes(4):
+                    return data
+                movie = start, body, end
+        if not movie:
+            return data
+        offset, body, end = movie
+        moov = bytearray(data[offset:end])
+
+        def relocate(first, last, depth=0):
+            for kind, _, pos, stop in _boxes(moov, first, last):
+                if depth < 4 and kind == (b"trak", b"mdia", b"minf", b"stbl")[depth]:
+                    relocate(pos, stop, depth + 1)
+                elif depth == 4 and kind in (b"stco", b"co64"):
+                    width, fmt = (4, ">I") if kind == b"stco" else (8, ">Q")
+                    if (
+                        stop - pos < 8
+                        or struct.unpack_from(">I", moov, pos + 4)[0] * width != stop - pos - 8
+                    ):
+                        raise ValueError
+                    for i in range(pos + 8, stop, width):
+                        address = struct.unpack_from(fmt, moov, i)[0]
+                        if not media[1] <= address < media[2]:
+                            raise ValueError
+                        struct.pack_into(fmt, moov, i, address + len(moov))
+
+        relocate(body - offset, len(moov))
+        return b"".join((data[: media[0]], moov, data[media[0] : offset], data[end:]))
+    except (ValueError, struct.error):
+        return data
+
+
+def _decode_reason(stderr):
+    # FFmpeg sometimes includes container metadata in diagnostics. Never log arbitrary stderr.
+    detail = stderr.lower()
+    for marker, reason in (
+        (b"partial file", "partial_file"),
+        (b"moov atom not found", "missing_moov"),
+        (b"matches no streams", "no_audio_stream"),
+        (b"invalid data", "invalid_data"),
+        (b"not on whitelist", "unsupported_format"),
+        (b"error while decoding", "decode_error"),
+    ):
+        if marker in detail:
+            return reason
+    return "invalid_data"
+
+
+def decode(data, *, stats=None):
     if not data or len(data) > MAX_BYTES:
-        raise InvalidAudio("录音为空或超过 15 MiB，请分段录制")
+        raise InvalidAudio("录音为空或超过 15 MiB，请分段录制", "oversize" if data else "empty_upload")
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("主机缺少 FFmpeg")
@@ -77,34 +159,43 @@ def decode(data):
         "wav,ogg,matroska,webm,mov,mp4,m4a,3gp,3g2,mj2",
         "-threads",
         "1",
+        "-fflags",
+        "+genpts+igndts",
         "-i",
         "pipe:0",
         "-map",
         "0:a:0",
-        "-t",
-        str(MAX_SECONDS + 1),
+        # Browser media clocks can jump when capture resumes. Bound samples, not timestamps.
+        "-af",
+        f"aresample={SAMPLE_RATE},asetpts=N/SR/TB,atrim=end_sample={MAX_SECONDS * SAMPLE_RATE + 1}",
         "-ar",
         str(SAMPLE_RATE),
         "-ac",
         "1",
         "-f",
         "f32le",
-        "-fs",
-        str(MAX_PCM + SAMPLE_RATE * 4),
         "pipe:1",
     ]
     result = subprocess.run(
         cmd,
-        input=data,
+        input=_streamable_mp4(data),
         stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
         timeout=25,
         creationflags=CREATE_NO_WINDOW,
     )
-    if result.returncode or len(result.stdout) < SAMPLE_RATE or len(result.stdout) % 4:
-        raise InvalidAudio("音频无效或太短，请重新录音")
-    if len(result.stdout) > MAX_PCM:
-        raise InvalidAudio("录音超过 2 分钟，请分段录制")
+    size = len(result.stdout)
+    if stats is not None:
+        stats["pcm_bytes"] = size
+    reason = _decode_reason(result.stderr) if result.stderr else None
+    if result.returncode or not size or size % 4 or reason == "partial_file":
+        reason = reason or ("empty_pcm" if not size else "decode_error")
+        LOG.warning("FFmpeg audio: %s rc=%s input=%d pcm=%d", reason, result.returncode, len(data), size)
+        raise InvalidAudio("录音数据无法解码，请重试转写", reason)
+    if size < SAMPLE_RATE * 4 * 150 // 1000:
+        raise InvalidAudio("有效录音不足 0.15 秒，请检查麦克风", "too_short")
+    if size > MAX_PCM:
+        raise InvalidAudio("录音超过 2 分钟，请分段录制", "too_long")
     return result.stdout
 
 
@@ -149,6 +240,33 @@ def _offline_env():
     )
 
 
+def recognize(model, audio):
+    segments, _ = model.transcribe(
+        audio,
+        language="zh",
+        vad_filter=True,
+        vad_parameters=dict(min_silence_duration_ms=500),
+        beam_size=1,
+        temperature=0,
+        initial_prompt=PROMPT,
+        condition_on_previous_text=False,
+        repetition_penalty=1.1,
+        no_speech_threshold=0.6,
+    )
+    text = to_simplified("".join(s.text for s in segments).strip())
+    # Only collapse a sustained, identical closing phrase at the very end.
+    for phrase in ("谢谢大家的关注", "感谢大家的观看", "谢谢观看"):
+        parts = text.split(phrase)
+        if len(parts) < 6 or not phrase.startswith(parts[-1].strip("。！!，, \n")):
+            continue
+        start = len(parts) - 2
+        while start and not parts[start].strip("。！!，, \n"):
+            start -= 1
+        if len(parts) - 1 - start >= 5:
+            return phrase.join(parts[: start + 1]) + phrase + "。"
+    return text
+
+
 def worker_main(device):
     os.environ.update(_offline_env())
     import numpy as np
@@ -187,15 +305,7 @@ def worker_main(device):
         else:
             audio = np.frombuffer(pcm, dtype="<f4").astype(np.float32, copy=False)
             if np.isfinite(audio).all() and np.max(np.abs(audio)) > 0.001:
-                segments, _ = model.transcribe(
-                    audio,
-                    language="zh",
-                    vad_filter=True,
-                    beam_size=1,
-                    temperature=0,
-                    initial_prompt=PROMPT,
-                )
-                text = to_simplified("".join(segment.text for segment in segments).strip())
+                text = recognize(model, audio)
         reply = json.dumps(dict(text=text, device=device), ensure_ascii=False).encode("utf-8")
         sys.stdout.buffer.write(reply + b"\n")
         sys.stdout.buffer.flush()
@@ -341,11 +451,11 @@ def warmup():
     return thread
 
 
-def transcribe(data, *, with_device=False):
+def transcribe(data, *, with_device=False, stats=None):
     with LOCK:
         _cancel_idle()
         try:
-            pcm = decode(data)
+            pcm = decode(data, stats=stats)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             if _worker is not None:
                 _arm_idle()
