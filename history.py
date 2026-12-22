@@ -1017,7 +1017,9 @@ class Library:
                         "total_tokens"
                     ) or x["tokens"]
                 if pos - checkpoint > 8 * MB and not compressed:
-                    self.publish(key, {**x, "indexing": True})
+                    # Until commit, retries must see the row matching the cached cursor and seen IDs.
+                    if not old:
+                        self.publish(key, {**x, "indexing": True})
                     checkpoint = pos
                     time.sleep(0)
         x.pop("indexing", None)

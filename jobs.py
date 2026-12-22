@@ -23,6 +23,8 @@ DONE = {"succeeded", "failed", "stopped", "interrupted"}
 LOG_LOCK = threading.Lock()
 MAX_CONCURRENT = 10
 CODEX_DEFAULT_SANDBOX = "workspace-write"
+FRAME_LIMIT = 32 * 1024**2
+TEXT_CHUNK = 32768
 DSH_ID = re.compile(r"(?:session-)?[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 SECRET = re.compile(
     r"""(?i)(?:bearer\s+|(?:\b[\w-]{0,48}(?:api[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|password|secret|authorization|cookie)|token|pin)["']?\s*[:=]\s*["']?(?:bearer\s+)?)[^\s"',;}]+|(?:sk-|ghp_|github_pat_|eyJ)[\w.\-]{15,}"""
@@ -120,6 +122,8 @@ def default_dir(raw):
 
 def agy_states():
     rows = agy_sessions(strict=True)
+    if rows is None:
+        rows = agy_sessions(strict=True)
     return None if rows is None else {sid: row["state"] for sid, row in rows.items()}
 
 
@@ -172,9 +176,11 @@ def occupied(sid, rows):
     return False
 
 
-def stdin_data(engine, prompt):
+def stdin_data(engine, prompt, message_id=None):
     if engine == "claude":
-        data = dict(type="user", message=dict(role="user", content=prompt))
+        data = dict(
+            type="user", message=dict(role="user", content=prompt), uuid=message_id or str(uuid.uuid4())
+        )
     elif engine == "antigravity":
         data = dict(event="user", message=dict(content=prompt))
     else:
@@ -246,6 +252,7 @@ def command(engine, d, sid, a):
             "--output-format",
             "stream-json",
             "--include-partial-messages",
+            "--replay-user-messages",
             "--permission-mode",
             "default",
         ]
@@ -497,6 +504,98 @@ def events(o, state):
     return out
 
 
+def read_frame(stream, *, cli=False):
+    """Return a binary line, b'' at EOF, or None after draining one oversized frame.
+
+    With cli=True, oversized JSON can retain its envelope with long strings replaced.
+    """
+    line = stream.readline(FRAME_LIMIT + 1)
+    if len(line) <= FRAME_LIMIT:
+        return line
+    if cli and line.lstrip().startswith(b"{"):
+        return _compact_frame(stream, line)
+    _discard_frame(stream, line)
+    return None
+
+
+def _discard_frame(stream, chunk):
+    while chunk and not chunk.endswith(b"\n"):
+        chunk = stream.readline(65536)
+
+
+def _compact_frame(stream, chunk):
+    # Drain oversized JSON strings in bounded reads, retaining the terminal envelope.
+    out = bytearray()
+    field_limit = min(1024**2, FRAME_LIMIT // 2)
+    omitted = "［超长字段已省略，请查看原生历史］".encode()
+    quoted = skipped = escaped = False
+    start = 0
+    while chunk:
+        pos = 0
+        for token in re.finditer(rb'\\+|"', chunk):
+            if token.start() != pos:
+                escaped = False
+            if not skipped:
+                out.extend(chunk[pos : token.start()])
+            pos = token.end()
+            if chunk[pos - 1] == 92:
+                escaped ^= (pos - token.start()) % 2 == 1
+                if not skipped:
+                    out.extend(token[0])
+            else:
+                if not escaped:
+                    if quoted:
+                        if skipped or len(out) - start > field_limit:
+                            out[start:] = omitted
+                        skipped = False
+                    else:
+                        start = len(out) + 1
+                    quoted = not quoted
+                if not skipped:
+                    out.append(34)
+                escaped = False
+            if len(out) > FRAME_LIMIT and not quoted:
+                _discard_frame(stream, chunk)
+                return None
+        if pos < len(chunk):
+            escaped = False
+            if not skipped:
+                out.extend(chunk[pos:])
+        if quoted and len(out) - start > field_limit:
+            out[start:] = b""
+            skipped = True
+        if len(out) > FRAME_LIMIT:
+            _discard_frame(stream, chunk)
+            return None
+        if chunk.endswith(b"\n"):
+            break
+        chunk = stream.readline(65536)
+    return bytes(out) if not quoted and len(out) <= FRAME_LIMIT else None
+
+
+def recovery_records(stream):
+    while True:
+        line = read_frame(stream)
+        if line == b"":
+            return
+        if line is None or re.match(rb'\s*\{\s*"type"\s*:\s*"(?:text|state|tool)"', line):
+            continue
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(row, dict) and row.get("type") not in ("text", "state", "tool"):
+            yield row
+
+
+def _finish_partial_record(file):
+    with LOG_LOCK, file.open("a+b") as stream:
+        if stream.seek(0, 2):
+            stream.seek(-1, 2)
+            if stream.read(1) != b"\n":
+                stream.write(b"\n")
+
+
 def append(file, value):
     line = (json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8", "replace")
     with LOG_LOCK, file.open("ab") as stream:
@@ -695,7 +794,8 @@ def _probe_output(engine, args, timeout):
         return result
     finally:
         tree.close()
-        tree.proc.wait(timeout=1)
+        if tree.proc.returncode is None:
+            tree.proc.wait(timeout=1)
 
 
 class Task:
@@ -716,21 +816,41 @@ class Task:
         self.process_exited = threading.Event()
         self.pipe = InputPipe()
         self.accepting = False
-        self.sent = self.results = 0
-        self.last_output = time.monotonic()
+        self.sent = self.results = self.flushed = self.acknowledged = 0
+        self.unconfirmed = set()
+        self.merge_candidate = False
+        self.log_incomplete = bool(meta.get("log_incomplete"))
+        self.log_needs_boundary = False
         self.closing = None
         self.failure = ""
         self.tail = ""
         self.notice_first = self.notice_tail = self.notice_error = ""
         self.attention = self.notice_ended = False
 
+    def _accepts_input(self):
+        return (
+            self.accepting
+            and not self.cancelled
+            and self.tree is not None
+            and not self.tree.exited()
+            and not self.proc.stdin.closed
+        )
+
+    def _enqueue(self, text):
+        engine = self.meta["engine"]
+        message_id = str(uuid.uuid4()) if engine == "claude" else None
+        if message_id:
+            self.unconfirmed.add(message_id)
+        self.merge_candidate = False
+        self.sent += 1
+        if engine not in {"cursor", "aider"}:
+            self.pipe.put(stdin_data(engine, text, message_id))
+
     def input(self, text):
         with self.lock:
-            if not self.accepting or self.cancelled or self.tree is None or self.tree.exited():
+            if not self._accepts_input():
                 return False
-            self.sent += 1
-            self.last_output = time.monotonic()
-            self.pipe.put(stdin_data(self.meta["engine"], text))
+            self._enqueue(text)
             return True
 
     def close_input(self):
@@ -746,6 +866,10 @@ class Task:
                 while (data := self.pipe.get()) is not None:
                     stdin.write(data)
                     stdin.flush()
+                    with self.lock:
+                        self.flushed += 1
+                        if self.merge_candidate and self.flushed == self.sent:
+                            self.close_input()
         except (OSError, ValueError):
             with self.lock:
                 if not self.cancelled and self.results < self.sent:
@@ -753,7 +877,8 @@ class Task:
                 self.close_input()
 
     def guard(self):
-        while not self.finished.is_set():
+        reported = False
+        while not self.finished.wait(0.1):
             with self.lock:
                 if self.tree is None:
                     return
@@ -761,32 +886,62 @@ class Task:
                     self.tree.terminate()
                     self.process_exited.set()
                     return
-                now = time.monotonic()
-                if self.closing is not None and now - self.closing > 12:
-                    self.failure = "关闭输入后 CLI 未退出，已终止任务进程树"
-                    self.tree.terminate()
-                if self.accepting and now - self.last_output > 1800:
-                    self.close_input()
-            self.finished.wait(0.1)
+                if (
+                    not reported
+                    and not self.cancelled
+                    and self.closing is not None
+                    and time.monotonic() - self.closing >= 60
+                ):
+                    logging.info("CLI still finishing after stdin EOF: %s", self.meta["id"])
+                    reported = True
 
     def result(self, state):
         with self.lock:
             self.results += 1
             if not state.get("ok"):
                 self.failure = self.failure or "CLI 返回失败，未继续接力"
-            if self.results >= self.sent or self.failure:
+            # A merged Claude turn needs CLI acknowledgement as well as a completed write.
+            self.merge_candidate = (
+                self.meta["engine"] == "claude"
+                and self.results < self.sent
+                and self.acknowledged == self.sent
+                and state.get("ok") is True
+            )
+            if self.results >= self.sent or self.failure or (self.merge_candidate and self.flushed == self.sent):
                 self.close_input()
             self.emit(dict(type="result", turn=self.results, ok=state.get("ok", False)))
             for key in ("partial", "tool", "seen_tools", "replied", "stream_error"):
                 state.pop(key, None)
 
     def emit(self, row):
-        append(self.file, {**row, "at": time.time()})
+        if row["type"] == "text" and len(row["text"]) > TEXT_CHUNK:
+            for start in range(0, len(row["text"]), TEXT_CHUNK):
+                self.emit(dict(row, text=row["text"][start : start + TEXT_CHUNK]))
+            return
+        with self.lock:
+            try:
+                if self.log_needs_boundary:
+                    _finish_partial_record(self.file)
+                    self.log_needs_boundary = False
+                append(self.file, {**row, "at": time.time()})
+            except OSError:
+                self.log_needs_boundary = True
+                self._log_failure()
+                if row["type"] in {"user", "queue"} or (
+                    row["type"] == "job" and row["job"]["status"] not in DONE
+                ):
+                    raise
+
         if getattr(self.owner, "notifications", None):
             try:
                 self.owner.notifications.observe(self, row)
             except Exception:
                 logging.warning("通知信号识别失败")
+
+    def _log_failure(self):
+        if not self.log_incomplete:
+            logging.warning("Job log unavailable: %s", self.meta["id"])
+        self.log_incomplete = True
 
     def output(self, value):
         if value and value["type"] == "text":
@@ -798,8 +953,9 @@ class Task:
                 r"(?i)bearer|authorization|api[_-]?key|token|password|secret|cookie|pin|sk-|ghp_|github_pat_|eyJ",
                 last,
             ):
-                unfinished = re.search(r"[A-Za-z0-9_-]+$", last)
-                cut += unfinished.start() if unfinished else len(last)
+                suffix = last[-80:]
+                unfinished = re.search(r"[A-Za-z0-9_-]+$", suffix)
+                cut += len(last) - (len(unfinished[0]) if unfinished else 0)
             if cut:
                 self.emit(dict(type="text", text=clean(self.tail[:cut])))
                 self.tail = self.tail[cut:]
@@ -815,8 +971,17 @@ class Task:
     def status(self, status, **fields):
         with self.lock:
             meta = {**self.meta, "status": status, **fields}
+            if self.log_incomplete:
+                meta["log_incomplete"] = True
             self.emit(dict(type="job", job=meta))
-            append(self.base / "audit.jsonl", dict(at=time.time(), **meta))
+            if self.log_incomplete:
+                meta["log_incomplete"] = True
+            try:
+                append(self.base / "audit.jsonl", dict(at=time.time(), **meta))
+            except OSError:
+                if status not in DONE:
+                    raise
+                logging.warning("Job completion audit unavailable: %s", self.meta["id"])
             self.meta = meta
 
     def stop(self):
@@ -869,10 +1034,7 @@ class Task:
                     env["CLAUDE_CODE_ENTRYPOINT"] = "cli"
                 self.status("running")
                 proc = self.spawn(cmd, env)
-                self.last_output = time.monotonic()
-                self.sent = 1
-                if engine not in {"cursor", "aider"}:
-                    self.pipe.put(stdin_data(engine, prompt))
+                self._enqueue(prompt)
                 self.accepting = duplex
                 if not duplex:
                     self.pipe.put(None)
@@ -880,28 +1042,47 @@ class Task:
                 writer.start()
                 threading.Thread(target=self.guard, daemon=True).start()
             with proc.stdout as stdout:
-                for line in stdout:
-                    with self.lock:
-                        self.last_output = time.monotonic()
+                for line in iter(lambda: read_frame(stdout, cli=engine != "aider"), b""):
+                    if line is None:
                         if engine == "aider":
-                            if line.strip():
-                                state["saw_output"] = True
-                            self.output(dict(type="text", text=line.decode("utf-8", "replace")))
+                            state["saw_output"] = True
+                        self.output(dict(type="state", text="CLI 单行输出超过安全上限，已略过此帧，请核对原生历史"))
+                        continue
+                    if engine == "aider":
+                        if line.strip():
+                            state["saw_output"] = True
+                        self.output(dict(type="text", text=line.decode("utf-8", "replace")))
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except (ValueError, RecursionError):
+                        if line.strip():
+                            state["diagnostic"] = clean(line.decode("utf-8", "replace").strip())[:400]
+                        continue
+                    if not isinstance(row, dict):
+                        continue
+                    with self.lock:
+                        kind = row.get("type")
+                        if engine == "claude" and kind == "user" and not row.get("parent_tool_use_id"):
+                            message_id = row.get("uuid")
+                            if isinstance(message_id, str) and message_id in self.unconfirmed:
+                                self.unconfirmed.remove(message_id)
+                                self.acknowledged += 1
                             continue
+                        if kind in ("assistant", "stream_event"):
+                            self.merge_candidate = False
                         try:
-                            row = json.loads(line)
-                        except ValueError:
-                            if line.strip():
-                                state["diagnostic"] = clean(line.decode("utf-8", "replace").strip())[:400]
-                            continue
-                        if not isinstance(row, dict):
-                            continue
-                        for value in events(row, state):
+                            projected = events(row, state)
+                        except (AttributeError, TypeError, KeyError, OverflowError):
+                            if state.get("terminal") or kind in ("result", "final", "turn.completed", "turn.failed") or row.get("event") == "result":
+                                state.update(terminal=True, ok=False, tokens=0, usd=None)
+                            projected = [dict(type="state", text="CLI 事件格式异常，请核对原生历史")]
+                        for value in projected:
                             self.output(value)
                         if state.get("session") and self.meta.get("session") != state["session"]:
                             self.meta = {**self.meta, "session": state["session"]}
                         terminal = state.pop("terminal", False)
-                        if terminal or row.get("type") == "assistant":
+                        if terminal or kind == "assistant":
                             self.output(None)
                         if terminal:
                             total_tokens += state.pop("tokens", 0)
@@ -909,16 +1090,26 @@ class Task:
                             if type(cost) in (float, int):
                                 total_usd = (total_usd or 0) + cost
                             self.result(state)
-            self.close_input()
+            with self.lock:
+                self.close_input()
+                if self.closing is None:
+                    self.closing = time.monotonic()
             self.output(None)
-            if not self.process_exited.wait(12):
-                raise ValueError("输出流关闭后 CLI 未退出")
-            rc = proc.wait(timeout=5)
+            if self.tree is not None and self.tree.job is None:
+                # The guard closes the POSIX process group before wait() can release its PID.
+                if not self.process_exited.wait(60):
+                    self.process_exited.wait()
+                rc = proc.wait()
+            else:
+                try:
+                    rc = proc.wait(timeout=60)
+                except sp.TimeoutExpired:
+                    rc = proc.wait()
             if engine in {"opencode", "aider"} and not self.cancelled:
                 state["ok"] = rc == 0 and state.get("saw_output") and not state.get("stream_error")
                 total_tokens = state.get("tokens", 0)
                 self.result(state)
-            if self.results < self.sent and not self.cancelled:
+            if self.results < self.sent and not self.cancelled and not self.merge_candidate:
                 self.failure = (
                     self.failure
                     or state.get("diagnostic")
@@ -941,8 +1132,12 @@ class Task:
                     if self.tree:
                         self.tree.close()
                         self.tree = None
-                if self.proc:
-                    self.proc.wait(timeout=5)
+                if self.proc is not None and rc is None and self.proc.returncode is None:
+                    try:
+                        self.proc.wait(timeout=5)
+                    except sp.TimeoutExpired:
+                        logging.warning("Waiting for CLI cleanup: %s", self.meta["id"])
+                        self.proc.wait()
                 if writer:
                     writer.join(2)
             except (OSError, sp.SubprocessError):
@@ -957,7 +1152,10 @@ class Task:
                         tokens=total_tokens,
                         usd=total_usd,
                     )
-                    ok = rc == 0 and state.get("ok") and not self.failure and self.results == self.sent
+                    merged = self.merge_candidate and self.flushed == self.sent and self.results > 0
+                    ok = rc == 0 and state.get("ok") and not self.failure and (self.results == self.sent or merged)
+                    if ok and merged:
+                        fields["coalesced"] = self.sent - self.results
                     if self.owner:
                         self.owner.finish(self, ok, fields)
                     else:
@@ -990,43 +1188,55 @@ class Queue:
             if not re.fullmatch(r"[0-9a-f]{32}", file.stem):
                 continue
             meta = None
-            with file.open("rb") as stream:
-                for line in stream:
-                    try:
-                        row = json.loads(line)
-                    except ValueError:
-                        continue
-                    if not isinstance(row, dict):
-                        continue
+            with file.open("rb", buffering=1024 * 1024) as stream:
+                for row in recovery_records(stream):
                     if row.get("type") == "job":
                         candidate = _obj(row.get("job"))
-                        if candidate.get("id") == file.stem and isinstance(candidate.get("status"), str):
+                        started = candidate.get("started", 0)
+                        if (
+                            candidate.get("id") == file.stem
+                            and isinstance(candidate.get("status"), str)
+                            and candidate["status"] in DONE | {"queued", "running"}
+                            and isinstance(candidate.get("engine"), str)
+                            and candidate["engine"]
+                            and type(started) in (int, float)
+                            and 0 <= started < float("inf")
+                        ):
+                            candidate.setdefault("started", 0)
                             meta = candidate
-                    elif row.get("type") == "user" and row.get("request") and "receipt" in row:
+                    elif (
+                        row.get("type") == "user"
+                        and isinstance(row.get("request"), str)
+                        and isinstance(row.get("receipt"), dict)
+                    ):
                         rid = row["request"]
                         self.requests[rid] = row["receipt"]
-                        if row.get("mode") != "inject":
+                        if row.get("mode") in ("queue", "interrupt") and isinstance(row.get("text"), str):
                             unresolved.setdefault(rid, file.stem)
-                            queued_text[rid] = row.get("text", "")
-                    elif row.get("type") == "queue" and row.get("action") in (
-                        "held",
-                        "started",
-                        "cancelled",
+                            queued_text[rid] = row["text"]
+                    elif (
+                        row.get("type") == "queue"
+                        and isinstance(row.get("queue_id"), str)
+                        and row.get("action") in ("held", "started", "cancelled")
                     ):
-                        rid = row.get("queue_id")
-                        unresolved[rid] = None
+                        rid = row["queue_id"]
+                        if row["action"] == "started":
+                            # A crash can leave the transition on disk before the child exists.
+                            unresolved.setdefault(rid, file.stem)
+                        else:
+                            unresolved[rid] = None
                         if row["action"] == "held":
                             held[rid] = (file.stem, row.get("reason", ""))
                         else:
                             held.pop(rid, None)
             if meta:
-                with file.open("rb") as stream:
-                    stream.seek(-1, 2)
-                    partial = stream.read(1) != b"\n"
-                if partial:
-                    with file.open("ab") as stream:
-                        stream.write(b"\n")
                 task = Task(base, meta)
+                try:
+                    _finish_partial_record(file)
+                except OSError:
+                    task.log_needs_boundary = True
+                    task.meta = {**task.meta, "log_incomplete": True}
+                    task._log_failure()
                 task.owner = self
                 self.tasks[file.stem] = task
                 if meta["status"] not in DONE:
@@ -1037,7 +1247,11 @@ class Queue:
         for rid, source in unresolved.items():
             if source in self.tasks and rid not in self.tasks:
                 reason = "应用已重启，请确认后重新发送"
-                self._transition(self.tasks[source], rid, "held", reason)
+                try:
+                    self._transition(self.tasks[source], rid, "held", reason)
+                except OSError:
+                    task = self.tasks[source]
+                    task.meta = {**task.meta, "log_incomplete": True}
                 held[rid] = (source, reason)
         for rid, (source, reason) in held.items():
             if source in self.tasks:
@@ -1100,12 +1314,12 @@ class Queue:
                 recent = path is not None and time.time() - path.stat().st_mtime < 15
             except OSError:
                 recent = False
+            if states is None:
+                warnings.append("Antigravity 状态查询重试后仍失败，请确认原会话空闲后再发送。")
             if recent:
                 warnings.append("最近 15 秒内有写入，请确认上一轮已结束再发送。")
             elif states and states.get(sid) in {"running", "busy", "active"}:
                 warnings.append("此会话在本机处于活跃状态，请确认没有并行操作。")
-            elif states is None:
-                warnings.append("无法查询会话状态，请确认上一轮已结束再发送。")
         if original and Path(original) != cwd and sid:
             warnings.append("此次将从所选新目录续接，不会迁移旧文件。")
         return dict(
@@ -1191,13 +1405,21 @@ class Queue:
     def _transition(self, task, rid, action, reason="", peer="hub"):
         row = dict(type="queue", queue_id=rid, action=action, reason=reason)
         task.emit(row)
-        append(self.base / "audit.jsonl", dict(at=time.time(), id=task.meta["id"], peer=peer, **row))
+        try:
+            append(self.base / "audit.jsonl", dict(at=time.time(), id=task.meta["id"], peer=peer, **row))
+        except OSError:
+            task._log_failure()
         self.waiting.pop(rid, None)
 
     def _hold(self, task, reason):
         for item in task.pending:
-            task.held.append(dict(queue_id=item["request"], text=clean(item["text"]), reason=reason))
-            self._transition(task, item["request"], "held", reason)
+            rid = item["request"]
+            task.held.append(dict(queue_id=rid, text=clean(item["text"]), reason=reason))
+            try:
+                self._transition(task, rid, "held", reason)
+            except OSError:
+                # The persisted user intent is still recoverable after a restart.
+                self.waiting.pop(rid, None)
         task.pending.clear()
 
     @staticmethod
@@ -1214,7 +1436,7 @@ class Queue:
         with self.lock:
             if rid in self.requests:
                 old = self.requests[rid]
-                if old["origin"] != d["id"] or old["digest"] != digest or old["requested"] != mode:
+                if old.get("origin") != d["id"] or old.get("digest") != digest or old.get("requested") != mode:
                     raise ValueError("请求 ID 已用于其他内容")
                 return old
             if rid in self.tasks:
@@ -1247,7 +1469,7 @@ class Queue:
                         for other in self.tasks.values()
                     ):
                         raise ValueError("已有更新的一轮，请刷新对话")
-                if mode == "inject" and (done or not task.input(text)):
+                if mode == "inject" and (done or not task._accepts_input()):
                     mode = "queue"
                 receipt = dict(
                     id=meta["id"],
@@ -1258,19 +1480,21 @@ class Queue:
                     requested=d["mode"],
                     digest=digest,
                 )
-                if mode == "inject":
-                    task.meta = {**task.meta, "injected": task.meta.get("injected", 0) + 1}
                 task.emit(
                     dict(
                         type="user", text=clean(text), request=rid, queue_id=rid, mode=mode, receipt=receipt
                     )
                 )
                 self.requests[rid] = receipt
-                append(
-                    self.base / "audit.jsonl", dict(at=time.time(), peer=peer, status="message", **receipt)
-                )
+                try:
+                    append(self.base / "audit.jsonl", dict(at=time.time(), peer=peer, status="message", **receipt))
+                except OSError:
+                    task._log_failure()
                 item = dict(request=rid, text=text, peer=peer, mode=mode)
-                if mode == "queue":
+                if mode == "inject":
+                    task._enqueue(text)
+                    task.meta = {**task.meta, "injected": task.meta.get("injected", 0) + 1}
+                elif mode == "queue":
                     task.pending.append(item)
                     self.waiting[rid] = task
                     if done:
@@ -1279,11 +1503,12 @@ class Queue:
                     self._hold(task, "任务已改派，旧队列未发送")
                     task.replacement = item
                     task.stop()
-        if mode == "interrupt" and not task.finished.wait(5):
+        if mode == "interrupt" and not task.finished.wait(12):
             with self.lock, task.lock:
                 if task.replacement:
+                    task.pending.append(task.replacement)
                     task.replacement = None
-                    self._transition(task, rid, "held", "旧进程未在 5 秒内退出，未改派")
+                    self._hold(task, "旧进程未在 12 秒内退出，未改派")
                 if rid not in self.tasks:
                     raise ValueError("旧进程尚未安全退出，未并行改派")
         return receipt
@@ -1294,8 +1519,8 @@ class Queue:
             receipt = self.requests.get(rid)
             if not task or not receipt or job_id not in (task.meta["id"], receipt["origin"], receipt["id"]):
                 raise ValueError("该条消息不在待发队列")
-            task.pending = [item for item in task.pending if item["request"] != rid]
             self._transition(task, rid, "cancelled", peer=peer)
+            task.pending = [item for item in task.pending if item["request"] != rid]
             return {"ok": True, "queue_id": rid}
 
     def _handoff(self, task):
@@ -1327,31 +1552,35 @@ class Queue:
             return
         item = task.pending[0]
         rid, text = item["request"], item["text"]
-        child = Task(
-            self.base,
-            dict(
-                id=rid,
-                engine=meta["engine"],
-                cwd=cwd,
-                resume=sid,
-                fork=False,
-                parent=meta["id"],
-                queue_id=rid,
-                started=time.time(),
-                peer=item["peer"],
-                local=False,
-                title=clean(text)[:100],
-                digest=self.requests[rid]["digest"],
-                **fields,
-            ),
-        )
-        child.pending = task.pending[1:]
+        try:
+            child = Task(
+                self.base,
+                dict(
+                    id=rid,
+                    engine=meta["engine"],
+                    cwd=cwd,
+                    resume=sid,
+                    fork=False,
+                    parent=meta["id"],
+                    queue_id=rid,
+                    started=time.time(),
+                    peer=item["peer"],
+                    local=False,
+                    title=clean(text)[:100],
+                    digest=self.requests[rid]["digest"],
+                    **fields,
+                ),
+            )
+            child.pending = task.pending[1:]
+            self._transition(task, rid, "started")
+            self._launch(child, cmd, text)
+        except OSError:
+            self._hold(task, "任务日志不可写，未自动发送")
+            return
         task.pending = []
         for pending in child.pending:
             self.waiting[pending["request"]] = child
-        self._transition(task, rid, "started")
         self.handoffs[meta["id"]] = rid
-        self._launch(child, cmd, text)
 
     def finish(self, task, ok, fields):
         with self.lock, task.lock:

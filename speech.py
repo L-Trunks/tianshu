@@ -305,6 +305,8 @@ def _exchange(device, pcm):
         return result["text"]
     finally:
         timeout.cancel()
+        # A callback already in flight must finish before the worker can be reused.
+        timeout.join()
 
 
 def _run(pcm):

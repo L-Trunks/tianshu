@@ -20,7 +20,7 @@ import polish
 import session_archive
 import engines
 
-VERSION = "12-tianshu"
+VERSION = "13-tianshu"
 LOCAL_API = {"/api/notifications/emit", "/api/relay/file", "/api/relay/text"}
 WEB = Path(__file__).resolve().parent / "web"
 LIFE = 2592000
@@ -148,12 +148,21 @@ class App:
                 self.stats = dict(
                     cpu=psutil.cpu_percent(), ram=psutil.virtual_memory().percent, **gpu_stats()
                 )
-                self.agents = jobs.agents()
-                self.agents_at = time.monotonic()
-                self.agy = self.lib.agy = jobs.agy_sessions()
             except Exception:
                 logging.exception("monitor")
             time.sleep(10)
+
+    def monitor_agents(self, engine):
+        while True:
+            try:
+                if engine == "claude":
+                    self.agents = jobs.agents()
+                    self.agents_at = time.monotonic()
+                else:
+                    self.agy = self.lib.agy = jobs.agy_sessions()
+            except Exception:
+                logging.exception("monitor %s", engine)
+            time.sleep(6 if engine == "claude" else 10)
 
     def sessions(self, include_empty=False):
         live = {a["sessionId"]: a for a in self.agents or [] if jobs.occupied(a["sessionId"], [a])}
@@ -770,6 +779,10 @@ class Handler(BaseHTTPRequestHandler):
                 remaining -= len(chunk)
 
     def stream(self, t, offset):
+        def reject_constant(value):
+            # Python accepts NaN and Infinity; the browser's JSON.parse rejects both.
+            raise ValueError(value)
+
         with t.file.open("rb") as f:
             if not 0 <= offset <= os.fstat(f.fileno()).st_size:
                 raise ValueError("游标无效")
@@ -782,24 +795,39 @@ class Handler(BaseHTTPRequestHandler):
             tick = time.monotonic()
             while not self.server.closing.is_set():
                 pos = f.tell()
-                line = f.readline()
+                line = jobs.read_frame(f)
+                if line is None:
+                    # Only advertise byte offsets that can be resumed at a line boundary.
+                    f.seek(-1, os.SEEK_CUR)
+                    if f.read(1) == b"\n":
+                        line = encode(dict(type="state", text="超大记录已跳过，请查看原生历史")) + b"\n"
+                    else:
+                        line = b""
                 if line.endswith(b"\n"):
                     try:
-                        json.loads(line)
-                    except ValueError:
+                        if not isinstance(json.loads(line.decode("utf8"), parse_constant=reject_constant), dict):
+                            continue
+                    except (ValueError, RecursionError):
                         continue
                     self.wfile.write(b"id: " + str(f.tell()).encode() + b"\ndata: " + line + b"\n")
                     self.wfile.flush()
-                    continue
-                f.seek(pos)
-                if t.meta["status"] in jobs.DONE and pos >= t.file.stat().st_size:
-                    self.wfile.write(b"event: end\ndata: {}\n\n")
-                    return
-                if time.monotonic() - tick >= 10:
-                    self.wfile.write(b": keepalive\n\n")
-                    self.wfile.flush()
                     tick = time.monotonic()
-                time.sleep(0.15)
+                    continue
+                # Re-read a partial frame only when more bytes arrive, even across long silences.
+                end = f.tell()
+                while not self.server.closing.is_set():
+                    done = t.meta["status"] in jobs.DONE
+                    if os.fstat(f.fileno()).st_size > end:
+                        f.seek(pos)
+                        break
+                    if done:
+                        self.wfile.write(b"event: end\ndata: {}\n\n")
+                        return
+                    if time.monotonic() - tick >= 10:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                        tick = time.monotonic()
+                    self.server.closing.wait(0.15)
 
 
 def listen(app, ip, port):
@@ -825,6 +853,8 @@ def main():
         app = server.app = App(settings)
         for target in (app.lib.loop, app.monitor):
             threading.Thread(target=target, daemon=True).start()
+        for engine in ("claude", "antigravity"):
+            threading.Thread(target=app.monitor_agents, args=(engine,), daemon=True).start()
         helper = None
         if relay.clipboard is not None and settings.host in ("127.0.0.1", "localhost"):
             import hotkey

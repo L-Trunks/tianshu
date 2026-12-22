@@ -344,7 +344,7 @@ class Helper:
     def request(self, path, data, mime):
         if self.port is None or not 1 <= int(self.port) <= 65535:
             raise RuntimeError("语修服务端口未配置")
-        conn = http.client.HTTPConnection("127.0.0.1", int(self.port), timeout=90)
+        conn = http.client.HTTPConnection("127.0.0.1", int(self.port), timeout=300)
         try:
             conn.request("POST", "/api/" + path, data, {"Content-Type": mime, "X-Hub-Token": self.token})
             response = conn.getresponse()

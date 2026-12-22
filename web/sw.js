@@ -1,4 +1,4 @@
-const VERSION = '12-tianshu';
+const VERSION = '13-tianshu';
 const icons = new Set(['/icon.svg','/icon-192.png','/icon-512.png']);
 self.addEventListener('install', event => event.waitUntil(self.skipWaiting()));
 self.addEventListener('activate', event => event.waitUntil(self.clients.claim()));

@@ -530,6 +530,7 @@ class Notifications:
             and self._enabled(self.settings, "job.needs_attention")
             and needs_attention(t.notice_tail)
         ):
+            t.attention_at = time.monotonic()
             t.attention = self.workers["events"].submit(
                 self._job, t.meta.copy(), "job.needs_attention", "需要人工确认，请打开会话查看"
             )
@@ -565,10 +566,13 @@ class Notifications:
         state = m["status"]
         duration = f"{m.get('seconds', 0)} 秒"
         if state == "succeeded":
-            if t.attention:
+            if t.attention and time.monotonic() - t.attention_at < 20:
                 return
             typ = "job.completed"
-            message = t.notice_first.strip().split("\n", 1)[0] or "执行结束"
+            if t.attention:
+                message = t.notice_tail.strip().rsplit("\n", 1)[-1] or "执行结束"
+            else:
+                message = t.notice_first.strip().split("\n", 1)[0] or "执行结束"
         elif state == "stopped":
             typ = "job.cancelled"
             message = "打断改派" if interrupted else "手动停止"

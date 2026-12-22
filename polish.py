@@ -201,7 +201,7 @@ def complete(provider, config, messages):
         headers["Authorization"] = "Bearer " + key
     body = dict(model=config["model"], messages=messages, stream=False)
     cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
-    conn = cls(url.hostname, url.port, timeout=12)
+    conn = cls(url.hostname, url.port, timeout=60 if provider == "ollama" else 12)
     try:
         conn.request("POST", path, json.dumps(body, ensure_ascii=False).encode("utf-8"), headers)
         response = conn.getresponse()

@@ -26,7 +26,7 @@ Run agents on your computer. Pick up the conversation on your phone.
 | --- | --- |
 | Conversations | Search projects, page through history and resume sessions |
 | Slash commands | Type `/` for suggestions. `/rename` tries native sync for Claude, Codex and AGY; DSH stays local |
-| Tasks | Review permissions and costs, follow SSE output and replay after reconnecting |
+| Tasks | Review permissions and costs, stream and replay via SSE. Overnight tasks keep running through quiet periods |
 | Notifications | Check completions, failures, interruptions and approvals. Opt into system tray alerts, Web Push and quiet hours |
 | Media | Open a lightbox, seek through video and download on demand |
 | Speech | Transcribe offline, add vocabulary and compare edits with the original |

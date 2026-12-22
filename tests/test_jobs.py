@@ -5,7 +5,7 @@ import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from sandbox import Sandbox
 
@@ -183,6 +183,20 @@ class JobTests(Sandbox):
         with self.assertRaises(ValueError):
             jobs.command("claude", {"permission_mode": "bypassPermissions"}, "", [])
 
+    def test_claude_stdin_uses_uuid_and_other_input_protocols_stay_compatible(self):
+        prompt = "--help & 中文\n第二行"
+        message_id = str(uuid4())
+        one = json.loads(jobs.stdin_data("claude", prompt, message_id))
+        two = json.loads(jobs.stdin_data("claude", prompt))
+        self.assertEqual(one, dict(type="user", uuid=message_id, message=dict(role="user", content=prompt)))
+        self.assertEqual(str(UUID(two["uuid"])), two["uuid"])
+        self.assertNotEqual(one["uuid"], two["uuid"])
+        self.assertEqual(
+            json.loads(jobs.stdin_data("antigravity", prompt)), dict(event="user", message=dict(content=prompt))
+        )
+        for engine in set(ALL) - {"claude", "antigravity"}:
+            self.assertEqual(jobs.stdin_data(engine, prompt), prompt.encode("utf-8"))
+
     def test_new_commands_only_start_and_keep_option_shaped_prompt_literal(self):
         self.install("gemini", "opencode", "cursor", "aider")
         text = "--help & 中文"
@@ -222,9 +236,13 @@ class JobTests(Sandbox):
         self.assertEqual(queue.snapshot(), [])
 
     def test_recovery_holds_unsent_intents_without_dispatching(self):
+        self.check_recovered_intent(started=False)
+        self.check_recovered_intent(started=True)
+
+    def check_recovered_intent(self, *, started):
         job_id, rid = uuid4().hex, uuid4().hex
         file = self.data / "jobs" / (job_id + ".jsonl")
-        file.parent.mkdir()
+        file.parent.mkdir(exist_ok=True)
         saved = [
             {"type": "job", "job": {"id": job_id, "engine": "codex", "status": "running"}},
             {
@@ -235,15 +253,17 @@ class JobTests(Sandbox):
                 "text": "pending",
             },
         ]
+        if started:
+            saved.append({"type": "queue", "queue_id": rid, "action": "started"})
         file.write_text("\n".join(map(json.dumps, saved)), "utf-8")
         for _ in range(2):
             queue = jobs.Queue(base=self.data, lib=self.lib)
-            (row,) = queue.snapshot()
+            row = next(row for row in queue.snapshot() if row["id"] == job_id)
             self.assertEqual(row["status"], "interrupted")
             self.assertEqual([item["text"] for item in row["held"]], ["pending"])
             self.assertEqual(queue.running(), 0)
         log = [json.loads(line) for line in file.read_text("utf-8").splitlines()]
-        self.assertEqual([item["action"] for item in log if item["type"] == "queue"], ["held"])
+        self.assertEqual([item["action"] for item in log if item["type"] == "queue"].count("held"), 1)
 
     @unittest.skipUnless(os.name == "nt", "Windows suspended process enrollment")
     def test_failed_job_enrollment_never_runs_the_suspended_program(self):
