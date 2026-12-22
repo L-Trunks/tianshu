@@ -1,6 +1,8 @@
 import http.client
 import json
 import os
+import re
+from contextlib import closing
 from pathlib import Path
 import threading
 from unittest.mock import patch
@@ -121,6 +123,25 @@ class ServerCase(Sandbox):
 
 
 class Server(ServerCase):
+    def test_confirmation_assets_match_advertised_version(self):
+        self.login()
+        version = self.call("status")[2]["version"]
+        self.assertEqual(version, "15-tianshu")
+        with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=4)) as conn:
+            for route in ("/", "/app.js", "/sw.js", "/manifest.webmanifest"):
+                conn.request("GET", route)
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200)
+                text = response.read().decode("utf8")
+                self.assertEqual(set(re.findall(r"\d+-tianshu", text)), {version}, route)
+                if route == "/":
+                    for field in ("confirmed", "replyConfirm"):
+                        control = re.search(rf'<input [^>]*id="{field}"[^>]*>', text)
+                        self.assertIsNotNone(control, field)
+                        self.assertIn('type="checkbox"', control[0])
+                        self.assertNotIn("required", control[0])
+                        self.assertNotIn("checked", control[0])
+
     def test_auth_and_origin(self):
         self.assertEqual(self.call("status")[0], 401)
         self.assertEqual(self.call("login", {"code": "bad"})[0], 401)

@@ -905,7 +905,7 @@ function updateMode(){
   $('midMode').replaceChildren(midLabels[midMode],icon('chevron'));
   $('midMode').classList.toggle('interrupt',midMode==='interrupt');
   $('reply').placeholder={inject:'补充一句…',queue:'本轮成功后继续…',interrupt:'停止当前任务，改为…'}[midMode];
-  $('sendHint').textContent=midMode==='interrupt'?'发送即停止当前任务，并确认改派与费用':'点发送即确认本次路由、权限与费用';
+  updateSendHint();
 }
 $('midMode').onclick=()=>{
   const choices=midModes();midMode=choices[(choices.indexOf(midMode)+1)%choices.length];midRequest=null;updateMode();
@@ -991,7 +991,7 @@ function dock(){
     if(midTarget!==job?.id){midTarget=job?.id;midMode=midModes()[0];midRequest=null}
     updateMode();
   }else{
-    midTarget='';$('reply').placeholder=localOnly()?'输入 / 使用本地命令':commandsEnabled?'继续对话，或输入 / …':'继续对话…';$('sendHint').textContent='点发送即确认本次路由、权限与费用';
+    midTarget='';$('reply').placeholder=localOnly()?'输入 / 使用本地命令':commandsEnabled?'继续对话，或输入 / …':'继续对话…';
   }
   $('strategy').textContent=x.occupied?'桌面占用 · 自动分叉':x.unknown?'状态未知 · 发送前重查':engine==='antigravity'?'Antigravity 续接':engine==='dsh'?'DSH · 工作区可写':engine==='codex'?`Codex · ${$('sandbox').value==='read-only'?'只读':'工作区可写'}`:$('fork').checked?'分叉续接':'原位续接';
   const chosen=engine==='claude'?[$('model').value,$('effort').value]:engine==='antigravity'?[$('mode').value,$('effort').value]:[];
@@ -1484,11 +1484,31 @@ reply.onkeydown=e=>{
   else if(e.key==='Enter'||e.key==='Tab')commandMenu.children[commandIndex]?.click();
   else selectCommand(commandIndex+(e.key==='ArrowUp'?-1:1));
 };
+function autoConfirm(){return localStorage.hubAutoConfirm==='1'}
+function updateSendHint(){
+  const text=reply.value.trim(),remember=autoConfirm();
+  const hint=localOnly()?'只读会话 · 仅可使用本地命令':commandsEnabled&&text.startsWith('/')?'本地命令不计费，CLI 与技能按原路由执行':(active(job)||stream)&&midMode==='interrupt'?'发送即停止当前任务，并确认改派与费用':'';
+  show('sendOptions',!!text);show('replyConsent',!hint);show('sendHint',!!text&&(!!hint||!remember));
+  $('sendHint').textContent=hint||(remember?'':'点发送即确认本次路由、权限与费用');
+  $('go').setAttribute('aria-label',remember?'发送':'发送并确认本次路由、权限与费用');
+}
+function syncConsent(){
+  const remember=autoConfirm();
+  $('confirmed').checked=$('replyConfirm').checked=remember;
+  $('replyConsentText').textContent=remember?'已记住确认 · 取消勾选可恢复':'记住确认';
+  $('consentText').textContent=remember?'已记住路由、权限与费用确认 · 取消勾选可恢复':'确认路由、权限与费用，本浏览器以后不再提示';
+  if(sheet!=='edit')$('submit').textContent=sheet==='new'?'派发任务':'发送消息';
+  updateSendHint();
+}
+for(const id of ['confirmed','replyConfirm'])$(id).onchange=e=>{
+  localStorage.hubAutoConfirm=e.target.checked?'1':'0';
+  invalidate();
+};
+window.addEventListener('storage',e=>{if(e.key==='hubAutoConfirm'||e.key===null)invalidate()});
 function grow(){
   const text=reply.value.trim(),slash=commandsEnabled&&text.startsWith('/');
-  show('sendHint',!!text);reply.style.height='auto';reply.style.height=reply.scrollHeight+'px';
+  updateSendHint();reply.style.height='auto';reply.style.height=reply.scrollHeight+'px';
   $('go').disabled=!text||sending||!!voice||(localOnly()&&!slash);
-  $('sendHint').textContent=localOnly()?'只读会话 · 仅可使用本地命令':slash?'本地命令不计费，CLI 与技能按原路由执行':(active(job)||stream)&&midMode==='interrupt'?'发送即停止当前任务，并确认改派与费用':'点发送即确认本次路由、权限与费用';
 }
 $('reply').oninput=()=>{pending='';grow();suggestCommands()};$('expand').onclick=()=>{show('quick',$('quick').hidden);if(nearBottom())requestAnimationFrame(bottom)};
 for(const [target,id] of [['quick','reply'],['shortcuts','prompt']])for(const p of phrases)$(target).append(button(p,()=>{
@@ -1507,7 +1527,7 @@ function configure(x){
   $('send').reset();pickEngine(x?.engine||runners[0]);$('cwd').value=x?.workdir||x?.cwd||projects[0]||'';$('fork').checked=$('fork').disabled=!!x?.occupied;
   if(x?.model)$('model').value=x.model;if(x?.effort)$('effort').value=x.effort;if(x?.mode)$('mode').value=x.mode;
   $('sandbox').value=x?.sandbox==='read-only'?'read-only':'workspace-write';
-  applyCommandSettings(x?.commandSettings);
+  applyCommandSettings(x?.commandSettings);syncConsent();
 }
 function applyCommandSettings(settings={}){
   for(const id of ['model','effort','mode','sandbox','cwd'])if(typeof settings[id]==='string')$(id).value=settings[id];
@@ -1521,7 +1541,7 @@ function fields(){
   if(['claude','antigravity'].includes(engine))d.effort=$('effort').value;
   return d;
 }
-function invalidate(){checking++;plan=null;pending='';$('confirmed').checked=false;$('warning').textContent='';$('sendError').textContent='';$('submit').disabled=!!voice}
+function invalidate(){checking++;plan=null;pending='';syncConsent();$('warning').textContent='';$('sendError').textContent='';$('submit').disabled=!!voice||sending}
 $('send').oninput=e=>{if(e.target.id!=='confirmed')invalidate()};
 function projectButtons(){
   $('dirs').replaceChildren(...projects.map(p=>new Option(p,p)));
@@ -1550,9 +1570,10 @@ async function openSheet(kind,prepared=false){
   voiceStatus('prompt','');
   sheet=kind;const fresh=kind==='new';if(fresh){configure(null);$('prompt').style.height=''}
   $('action').textContent=fresh?'新任务':kind==='edit'?'续接设置':'确认续接';$('submit').textContent=fresh?'派发任务':kind==='edit'?'保存设置':'发送消息';
-  show('runners',fresh);show('writing',fresh);show('consent',kind!=='edit');$('confirmed').required=kind!=='edit';$('prompt').required=fresh;
-  $('confirmed').checked=false;
+  show('runners',fresh);show('writing',fresh);show('consent',kind!=='edit');$('prompt').required=fresh;
+  syncConsent();
   if(!prepared){$('sendError').textContent='';$('warning').textContent='';plan=null}
+  else if(plan&&!autoConfirm())$('submit').textContent='仅确认本次并发送';
   projectButtons();$('drawer').showModal();$('drawer').scrollTop=0;
   if(!fresh&&!prepared)await preflight();
 }
@@ -1578,7 +1599,7 @@ async function dispatch(text){
   }catch(e){
     if(rev!==version)return;
     preview?.remove();
-    plan=null;$('confirmed').checked=false;$('warning').textContent='';$('sendError').textContent=e.message+'。如连接中断，请先查任务记录。';
+    plan=null;syncConsent();$('warning').textContent='';$('sendError').textContent=e.message+'。如连接中断，请先查任务记录。';
     if(!$('drawer').open)await openSheet('reply',true);
   }
 }
@@ -1638,7 +1659,7 @@ $('go').onclick=run(async()=>{
   const rev=version;busy(true);
   try{
     const valid=await preflight();if(rev!==version)return;
-    if(!valid||plan.warnings.length||plan.occupied||plan.fork)return openSheet('reply',true);
+    if(!valid||(!autoConfirm()&&(plan.warnings.length||plan.occupied||plan.fork)))return openSheet('reply',true);
     await dispatch(text);
   }finally{busy(false)}
 });
@@ -1646,9 +1667,15 @@ $('close').onclick=()=>dismiss($('drawer'));$('drawer').onclose=()=>{cancelVoice
 $('send').onsubmit=async e=>{
   e.preventDefault();if(sending||voice||$('drawer').classList.contains('leaving'))return;
   if(!runners.includes(engine)){$('sendError').textContent='此引擎不可用，请重新选择';return}
-  if(!plan){if(!await preflight())return;if(sheet!=='edit'&&(plan.warnings.length||plan.occupied||plan.fork)){$('confirmed').checked=false;return}}
+  if(!plan){
+    if(!await preflight()||!$('drawer').open||$('drawer').classList.contains('leaving'))return;
+    if(sheet!=='edit'&&!autoConfirm()){
+      $('warning').textContent+=' · 请确认本次路由、权限与费用';
+      $('submit').textContent=sheet==='new'?'仅确认本次并派发':'仅确认本次并发送';return;
+    }
+  }
   if(sheet==='edit'){dismiss($('drawer'));return}
-  if(!$('confirmed').checked)return;
+
   const text=$(sheet==='new'?'prompt':'reply').value.trim();if(!text){$('sendError').textContent='请输入任务内容';return}
   busy(true);try{await dispatch(text)}finally{busy(false)}
 };
@@ -1772,7 +1799,7 @@ const inbox=(()=>{
     const allowed=()=>enabled&&!$('app').hidden&&trayEnabled()&&
       (document.hidden||localStorage.hubForegroundNotify==='1'&&!sameThread(x));
     if(!allowed())return;
-    const icon='/icon-192.png?v=14-tianshu',tag='hub-'+x.id;
+    const icon='/icon-192.png?v=15-tianshu',tag='hub-'+x.id;
     const options={body:x.body,tag,icon,badge:icon,data:{id:x.id},renotify:true,
       timestamp:Math.round((x.created_at||Date.now()/1000)*1000),
       requireInteraction:x.severity==='error'||x.category==='attention'};

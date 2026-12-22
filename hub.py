@@ -20,7 +20,7 @@ import polish
 import session_archive
 import engines
 
-VERSION = "14-tianshu"
+VERSION = "15-tianshu"
 LOCAL_API = {"/api/notifications/emit", "/api/relay/file", "/api/relay/text"}
 WEB = Path(__file__).resolve().parent / "web"
 LIFE = 2592000
