@@ -408,6 +408,10 @@ async function monitor(){
   const s=await api('status');const g=s.gpu;
 
   const capabilities=s.capabilities||[];
+  const handoff=capabilities.includes('queue-handoff');
+  if(canHandoff!==handoff){canHandoff=handoff;if(current)dock()}
+  const background=capabilities.includes('background-jobs');
+  if(canBackground!==background){canBackground=background;updateBackgroundJobs([]);if(current)dock()}
   inbox.configure(capabilities.includes('notifications'),capabilities.includes('host-toast'));
   const available=capabilities.includes('commands');
   if(commandsEnabled!==available){commandsEnabled=available;if(!available)closeCommands(true);if(current)dock()}
@@ -424,6 +428,9 @@ async function monitor(){
   show('studioPush',hasClipboard);show('hostPull',hasClipboard);
   $('toHost').closest('label').hidden=!hasClipboard;
   show('hotkeyOptions',capabilities.includes('hotkey'));
+  const stamp=JSON.stringify([g,s.gpu_name,s.cpu,s.ram,s.running,s.max_concurrent,s.memory_warn,catalog.length]);
+  if(stamp===metricsStamp&&$('stats').firstElementChild)return;
+  metricsStamp=stamp;
   $('stats').replaceChildren(el('i','dot'),...(g?[el('b','gpu',s.gpu_name+' '+g[2]+'°C')]:[]),el('span','',`CPU ${Math.round(s.cpu||0)}%`),el('span',s.memory_warn?'memory-warn':'',`RAM ${Math.round(s.ram||0)}%`),el('b','',`并发 ${s.running} / ${s.max_concurrent??'—'}`),icon('chevron'));
   $('metrics').replaceChildren(...(g?[el('span','',`${s.gpu_name} · 显存 ${(g[0]/1024).toFixed(1)} / ${Math.round(g[1]/1024)} GB`)]:[]),el('span','',`${catalog.length} 个可用引擎`));
 
@@ -443,6 +450,10 @@ function showJobContext(x){$('context').textContent=[engines[engine],labels[x.st
 function setTab(k){tab=k;for(const t of ['sessions','tasks','studio','relay'])$(t).setAttribute('aria-current',String(t===k))}
 // A job is a single turn. Navigation and settings belong to the conversation.
 let job=null, historyRows=[], turns=[], pageSeq=0, syncSeq=0, indexTimer, listSeq=0;
+let canBackground=false,backgroundTasks=[],backgroundStamp='',metricsStamp='';
+let jobsRequest,threadSync,historyRequest,lastSync=0;
+const stoppedBackground=new Set(),endedJobs=new Set();
+const foreground=j=>active(j)&&!endedJobs.has(j.id);
 const jobSid=j=>j?.session||j?.resume||'';
 const identity=(engine,sid)=>`${engine}:${sid}`;
 const sameSession=(x,j)=>x.engine===j.engine && !!x.sid && x.sid===jobSid(j) && !(j.fork&&!j.session);
@@ -451,8 +462,64 @@ function closeThread(){
   cancelVoice();dropRecording();voiceStatus('reply','');$('lightbox').close();
   version++;pageSeq++;syncSeq++;checking++;listSeq++;
   clearTimeout(indexTimer);stream?.close();stream=null;cursor='';job=null;current=null;
+  endedJobs.clear();lastSync=0;updateBackgroundJobs([]);$('backgroundDialog').close();
   historyRows=[];turns=[];historyKey='';before=0;pending='';plan=null;
 }
+function loadJobs(force=false){
+  const rev=version;
+  if(!force&&jobsRequest?.rev===rev)return jobsRequest.promise;
+  const request={rev};jobsRequest=request;
+  request.promise=api('jobs').then(jobs=>{
+    if(rev===version&&jobsRequest===request)updateBackgroundJobs(jobs);
+    return jobs;
+  }).finally(()=>{if(jobsRequest===request)jobsRequest=null});
+  return request.promise;
+}
+function updateBackgroundJobs(jobs){
+  backgroundTasks=canBackground&&current?jobs.filter(j=>j.background===true&&!active(j)&&(sameSession(current,j)||j.id===job?.id)):[];
+  const entry=$('backgroundJobs'),count=backgroundTasks.length;
+  show('backgroundJobs',count>0);
+  const title=count?`后台任务 (${count})`:'后台任务';
+  if(entry.textContent!==title)entry.textContent=title;
+  if(!$('backgroundDialog').open)return;
+  const stamp=JSON.stringify(backgroundTasks.map(j=>[j.id,j.title,j.started]));
+  if(stamp===backgroundStamp)return;
+  backgroundStamp=stamp;
+  const list=$('backgroundList'),focusId=document.activeElement?.dataset.backgroundId;
+  list.replaceChildren(...backgroundTasks.map(j=>{
+    const row=el('div','bar'),title=j.title||'此前的任务';
+    const stop=button('停止后台',async()=>{
+      if(!canBackground||stoppedBackground.has(j.id)||!backgroundTasks.some(x=>x.id===j.id))return;
+      if(!confirm(`停止「${title.slice(0,100)}」的后台进程？`))return;
+      const rev=version;
+      stoppedBackground.add(j.id);stop.disabled=true;
+      try{
+        await api('stop',{id:j.id,background:true});
+        if(rev===version){
+          updateBackgroundJobs(backgroundTasks.filter(x=>x.id!==j.id));
+          run(()=>loadJobs(true))();
+        }
+      }finally{
+        stoppedBackground.delete(j.id);
+        for(const b of list.querySelectorAll('.stop-background'))if(b.dataset.backgroundId===j.id)b.disabled=false;
+      }
+    },'stop-background');
+    stop.dataset.backgroundId=j.id;stop.disabled=stoppedBackground.has(j.id);
+    stop.setAttribute('aria-label',`停止后台 · ${title}`);
+    row.append(el('span','grow',title),stop);return row;
+  }));
+  show('backgroundEmpty',!count);
+  if(focusId)([...list.querySelectorAll('button')].find(b=>b.dataset.backgroundId===focusId&&!b.disabled)||$('backgroundClose')).focus();
+}
+$('backgroundJobs').onclick=()=>{
+  if(!backgroundTasks.length||$('backgroundDialog').open)return;
+  $('backgroundDialog').showModal();backgroundStamp='';updateBackgroundJobs(backgroundTasks);
+  run(loadJobs)();
+};
+$('backgroundClose').onclick=()=>$('backgroundDialog').close();
+$('backgroundDialog').addEventListener('close',()=>{
+  if(current&&desktopShortcut.matches&&$('backgroundJobs').hidden&&!$('composer').hidden&&!$('reply').readOnly)$('reply').focus({preventScroll:true});
+});
 function remember(jobId=job?.id){
   const record={key:current?.key||'',sid:current?.sid||'',engine:current?.engine||engine,jobId:jobId||'',tab};
   localStorage.lastSession=JSON.stringify(record);
@@ -742,16 +809,25 @@ function tools(rows,key){
   n.extend=(extra,first=false)=>{data=first?[...extra,...data]:[...data,...extra];paint()};
   n.ontoggle=()=>{if(n.open&&!steps.childElementCount)paint()};paint();return n;
 }
+const rowKeys=new WeakMap(),rowNodes=new WeakMap();
+function rowKey(row){
+  if(!rowKeys.has(row))rowKeys.set(row,JSON.stringify(row));
+  return rowKeys.get(row);
+}
 function mergePage(previous,incoming){
   if(!previous.length||!incoming.length)return incoming.length?incoming:previous;
-  const signature=r=>JSON.stringify([r.role,r.time,r.more,r.text,r.steps?.map(s=>[s.name,s.time,s.text])]);
-  // Match the overlap, not just the first text: users often repeat the same quick reply.
-  const keys=previous.map(signature), latest=incoming.map(signature);
-  for(let i=Math.max(0,keys.length-latest.length);i<keys.length;i++){
-    if(keys[i]!==latest[0])continue;
-    if(keys.slice(i).every((key,n)=>key===latest[n]))return i?[...previous.slice(0,i),...incoming]:incoming;
+  const keys=previous.map(rowKey),fresh=incoming.map(rowKey);
+  let offset=-1,count=0;
+  for(let i=0;i<keys.length;i++){
+    if(keys[i]!==fresh[0])continue;
+    let matched=1;
+    while(matched<fresh.length&&keys[i+matched]===fresh[matched])matched++;
+    if(matched>=count){offset=i;count=matched}
+    if(matched===fresh.length||i+matched===keys.length)break;
   }
-  return incoming;
+  if(offset<0)return incoming;
+  if(count===fresh.length)return previous;
+  return [...previous.slice(0,offset+count),...incoming.slice(count)];
 }
 function matchesPrompt(row,j,prompt){
   if(row.role!=='user')return false;
@@ -760,62 +836,116 @@ function matchesPrompt(row,j,prompt){
   const text=row.text.trim();
   return text===prompt||!!(j.title&&text.startsWith(j.title.trim())&&j.title.trim().length>=Math.min(text.length,95));
 }
-function historyMatch(j,prompt){
-  return historyRows.findLastIndex(r=>matchesPrompt(r,j,prompt));
+function historyPrompt(j,prompt,floor=-1,prior=0){
+  let best=-1,distance=Infinity;
+  for(let i=0;i<historyRows.length;i++){
+    const row=historyRows[i];
+    if(!matchesPrompt(row,j,prompt))continue;
+    if(prior>0){prior--;continue}
+    if(i<=floor)continue;
+    const stamp=typeof row.time==='number'?row.time*1000:Date.parse(row.time);
+    const delta=Math.abs(stamp-j.started*1000)||0;
+    if(delta<distance){best=i;distance=delta}
+  }
+  return best;
 }
-function renderRow(r){return r.role==='tools'?tools(r.steps,historyKey):block(r,historyKey)}
-function renderTurn(t){
-  const idx=historyMatch(t.job,t.prompt);
-  const matched=idx>=0 && historyRows.filter(r=>matchesPrompt(r,t.job,t.prompt)).length>t.prior;
-  let persisted='',toolsLeft=0;
+function renderRow(r){
+  if(!rowNodes.has(r))rowNodes.set(r,r.role==='tools'?tools(r.steps,historyKey):block(r,historyKey));
+  return rowNodes.get(r);
+}
+function renderTurn(t,floor){
+  const idx=historyPrompt(t.job,t.prompt,floor,t.prior);
+  const matched=idx>=0;
+  let persisted='',toolsLeft=0,end=idx;
   t.persistedUsers=[];
   if(matched){
-    for(const r of historyRows.slice(idx+1)){
+    for(let i=idx+1;i<historyRows.length;i++){
+      const r=historyRows[i];
       if(r.role==='user'){
         if(t.persistedUsers.length>=(t.job.injected||t.events.filter(e=>e.mode==='inject').length))break;
-        t.persistedUsers.push(r.text.trim());continue;
+        t.persistedUsers.push(r.text.trim());end=i;continue;
       }
+      end=i;
       if(r.role==='assistant')persisted+=r.text;
       if(r.role==='tools')toolsLeft+=r.steps.filter(v=>v.name!=='返回结果').length;
     }
   }
+  t.renderedRows=historyRows;t.floor=floor;t.nextFloor=matched?end:floor;t.after=end;t.dirty=false;
   t.node.replaceChildren();t.live=null;t.skip=persisted;t.toolsLeft=toolsLeft;
   if(!matched)t.node.append(block({role:'user',text:t.prompt}));
   if(t.job.log_incomplete&&t.job.id!==job?.id)t.node.append(el('p','step',jobInfo(t.job)));
   const output=t.events.filter(e=>e.type==='text').map(e=>e.text).join('');
-  t.synced=matched && t.done && !!persisted && !t.trimmed && persisted.startsWith(output);
-  if(t.trimmed){t.skip='';t.toolsLeft=0;tailNotice(t)}
+  const covered=t.trimmed?persisted.slice(t.discarded||0):persisted;
+  const overlap=!t.trimmed||!!covered&&(output.startsWith(covered)||covered.startsWith(output));
+  t.synced=matched&&t.done&&!!persisted&&!!output&&!!overlap&&covered.startsWith(output);
+  if(t.trimmed){
+    t.skip=overlap?covered:'';t.toolsLeft=0;
+    if(!t.synced&&persisted.length<(t.discarded||0))tailNotice(t);
+  }
   for(const e of t.events){
     if(e.type==='user'&&e.action==='started')continue;
     if(!t.synced||e.type==='error'||e.type==='user')paintEvent(t,e);
   }
 }
 function renderHistory(){
-  const fragment=document.createDocumentFragment();
-  for(const r of historyRows)fragment.append(renderRow(r));
-  for(const t of turns){renderTurn(t);fragment.append(t.node)}
-  for(const card of $('thread').querySelectorAll(':scope > .command-card'))fragment.append(card);
-  if(!fragment.childElementCount)fragment.append(el('p','step',before?'本段只有系统事件，请加载更早记录':'暂无对话'));
-  $('thread').replaceChildren(fragment);
+  const thread=$('thread'),entries=historyRows.map(renderRow),after=new Map(),tail=[];
+  let floor=-1;
+  for(const t of turns){
+    if(t.renderedRows!==historyRows||t.floor!==floor||t.dirty)renderTurn(t,floor);
+    floor=t.nextFloor;
+    if(t.after<0)tail.push(t.node);
+    else{
+      if(!after.has(t.after))after.set(t.after,[]);
+      after.get(t.after).push(t.node);
+    }
+  }
+  const nodes=entries.flatMap((n,i)=>[n,...(after.get(i)||[])]).concat(tail,[...thread.querySelectorAll(':scope > .command-card')]);
+  if(!nodes.length)nodes.push(thread.querySelector(':scope > .empty-thread')||el('p','step empty-thread',before?'本段只有系统事件，请加载更早记录':'暂无对话'));
+  const expected=new Set(nodes);
+  // Removing stale nodes first keeps existing selections and expanded rows attached.
+  for(const n of [...thread.children])if(!expected.has(n))n.remove();
+  let anchor=thread.firstChild;
+  for(const n of nodes){
+    if(n!==anchor)thread.insertBefore(n,anchor);
+    anchor=n.nextSibling;
+  }
 }
-async function page(older=false){
+function page(older=false){
   if(!historyKey)return;
+  const rev=version,key=historyKey,existing=historyRequest;
+  if(existing?.rev===rev&&existing.key===key){
+    if(older===existing.older)return existing.promise;
+    return existing.promise.catch(()=>{}).then(()=>{if(version===rev&&historyKey===key&&(!older||before))return page(older)});
+  }
+  const request={rev,key,older};historyRequest=request;
+  request.promise=loadPage(older).finally(()=>{if(historyRequest===request)historyRequest=null});
+  return request.promise;
+}
+async function loadPage(older){
   const seq=++pageSeq,key=historyKey,rev=version;
   $('earlier').disabled=true;
   try{
     const d=await api(`history?timeline=1&key=${encodeURIComponent(key)}`+(older?`&before=${before}`:''));
     if(seq!==pageSeq||rev!==version||key!==historyKey)return;
-    const y=scrollY,height=document.documentElement.scrollHeight,follow=nearBottom()||!historyRows.length;
+    const priorRows=historyRows,y=scrollY,height=document.documentElement.scrollHeight,follow=nearBottom()||!historyRows.length;
     if(older){
-      if(d.rows.at(-1)?.role==='tools'&&historyRows[0]?.role==='tools')historyRows[0].steps.unshift(...d.rows.pop().steps);
+      if(d.rows.at(-1)?.role==='tools'&&historyRows[0]?.role==='tools'){
+        historyRows=[{...historyRows[0],steps:[...d.rows.pop().steps,...historyRows[0].steps]},...historyRows.slice(1)];
+      }
       historyRows=[...d.rows,...historyRows];before=d.before;
     }else if(d.rows.length){
       const next=mergePage(historyRows,d.rows);
-      if(next===d.rows)before=d.before;
+      if(next===d.rows||rowKey(historyRows[0])===rowKey(d.rows[0]))before=d.before;
       historyRows=next;
     }else if(!historyRows.length)before=d.before;
-    show('earlier',!!before);renderHistory();
-    if(older)scrollTo(0,y+document.documentElement.scrollHeight-height);else if(follow)requestAnimationFrame(bottom);
+    show('earlier',!!before);
+    if(priorRows===historyRows&&$('thread').childElementCount&&!turns.some(t=>t.dirty))return;
+    renderHistory();
+    if(older)scrollTo(0,y+document.documentElement.scrollHeight-height);
+    else if(follow){
+      const position=scrollY;
+      requestAnimationFrame(()=>{if(rev===version&&scrollY===position)bottom()});
+    }
   }finally{if(seq===pageSeq)$('earlier').disabled=false}
 }
 function view(x){
@@ -828,7 +958,7 @@ function view(x){
 }
 async function read(x){
   view(x);remember();const rev=version;
-  const jobs=await api('jobs').catch(()=>{toast('任务状态暂不可用，先显示历史');return []});
+  const jobs=await loadJobs().catch(()=>{toast('任务状态暂不可用，先显示历史');return []});
   if(rev===version)await restoreTurns(jobs);
 }
 async function openJob(x){
@@ -848,19 +978,21 @@ async function openSaved(saved,sessions,jobs){
 async function restoreTurns(jobs,selected){
   const rev=version;
   const related=jobs.filter(j=>sameSession(current,j)||j.id===selected?.id).sort((a,b)=>a.started-b.started);
-  const running=related.find(active),latest=running||related.at(-1);
-  job=latest||null;
+  const running=related.find(foreground),latest=running||related.at(-1);
+  job=latest||null;updateBackgroundJobs(jobs);
   if(latest?.log_incomplete)showJobContext(latest);
   if(engine==='codex'&&job?.sandbox==='read-only'&&!current.commandSettings?.sandbox)$('sandbox').value='read-only';
   dock();remember();
   if(historyKey)await page();if(rev!==version)return;
   // The index can lag a new session. Replay its completed turns in order, never in place of history.
+  let floor=-1;
   for(const j of related){
-    if(active(j))continue;
+    if(foreground(j))continue;
     if(historyKey){
-      const idx=historyMatch(j,j.title);
-      if(j!==latest || (idx<0 && j.started<=current.time))continue;
-      if(idx>=0 && historyRows.slice(idx+1).some(r=>r.role==='assistant'||r.role==='user'))continue;
+      const idx=historyPrompt(j,j.title,floor);
+      if(idx>=0)floor=idx;
+      if(idx<0&&j.started<=current.time)continue;
+      if(idx>=0&&!(canBackground&&j.background)&&historyRows.slice(idx+1).find(r=>r.role==='assistant'||r.role==='user')?.role==='assistant')continue;
     }
     const t=addTurn(j,j.title,false);
     try{
@@ -868,7 +1000,7 @@ async function restoreTurns(jobs,selected){
       if(!res.ok)throw Error('回放不可用');
       await replay(t,res,rev);if(rev!==version)return;
     }catch{if(rev!==version)return;retain(t,{type:'error',text:'回放暂不可用，请刷新'})}
-    t.done=true;t.retries=0;
+    t.done=true;t.retries=0;t.dirty=true;
   }
   if(running)watch(running,running.title,false);
   else if(turns.length)renderHistory();
@@ -882,7 +1014,7 @@ async function restoreTurns(jobs,selected){
   requestAnimationFrame(bottom);
 }
 $('earlier').onclick=run(()=>page(true));
-$('latest').onclick=run(async()=>{await syncThread();if(current)bottom()});
+$('latest').onclick=run(async()=>{const rev=version;await syncThread(undefined,true);if(rev===version&&current)bottom()});
 
 function desktopCommand(x){
   const id=x?.session||x?.sid||x?.resume;
@@ -899,12 +1031,20 @@ $('desktop').onclick=run(async()=>{
   toast('已复制桌面续接命令'+hint);
 });
 const midLabels={inject:'中途插话',queue:'轮后排队',interrupt:'打断改派'};
-let midMode='inject',midTarget='',midRequest=null;
+let midMode='inject',midTarget='',midRequest=null,canHandoff=false;
+function describeQueue(){
+  const count=turns.find(t=>t.job.id===job?.id)?.events.filter(e=>e.type==='user'&&(e.action||e.mode)==='queue').length||0;
+  const waiting=canHandoff&&foreground(job)&&count>0;
+  const label=waiting?'停止并接力':'停止',status=waiting?`${count} 条待发`:'';
+  if($('stop').textContent!==label)$('stop').textContent=label;
+  show('queueState',waiting);
+  if($('queueState').textContent!==status)$('queueState').textContent=status;
+}
 function midModes(){return catalog.find(x=>x.id===engine)?.can_inject?['inject','queue','interrupt']:['queue','interrupt']}
 function updateMode(){
-  $('midMode').replaceChildren(midLabels[midMode],icon('chevron'));
+  if($('midMode').textContent!==midLabels[midMode])$('midMode').replaceChildren(midLabels[midMode],icon('chevron'));
   $('midMode').classList.toggle('interrupt',midMode==='interrupt');
-  $('reply').placeholder={inject:'补充一句…',queue:'本轮成功后继续…',interrupt:'停止当前任务，改为…'}[midMode];
+  $('reply').placeholder={inject:'补充一句…',queue:canHandoff?'本轮完成或停止后发送…':'本轮成功后继续…',interrupt:'停止当前任务，改为…'}[midMode];
   updateSendHint();
 }
 $('midMode').onclick=()=>{
@@ -921,7 +1061,7 @@ function markMessage(n,e){
     cancel.disabled=true;
     try{
       await api('jobs/cancel-queued',{id:e.id||e.receipt?.id||job.id,queue_id:e.queue_id});
-      e.action='cancelled';markMessage(n,e);
+      e.action='cancelled';markMessage(n,e);describeQueue();
     }catch(err){toast(err.message);cancel.disabled=false}
   },'cancel-queued');
   meta.append(' · ',cancel);
@@ -946,6 +1086,7 @@ function midEvent(t,e){
     const node=[...$('thread').querySelectorAll('.mid-message')].find(n=>n.dataset.queueId===key);
     if(node)markMessage(node,existing);
   }
+  describeQueue();
 }
 async function sendDuring(text){
   const t=turns.at(-1),target=job?.id,rev=version;
@@ -969,11 +1110,11 @@ async function sendDuring(text){
 
 function resumableEngine(){return catalog.some(c=>c.id===current?.engine&&c.can_resume&&c.can_dispatch)}
 function canReply(){return !!current?.sid&&resumableEngine()&&current.resumable!==false}
-function localOnly(){return commandsEnabled&&!!current&&((active(job)||stream)?!resumableEngine():!canReply())}
+function localOnly(){return commandsEnabled&&!!current&&((foreground(job)||stream)?!resumableEngine():!canReply())}
 function dock(){
   const x=current;if(!x)return;
   readerDelete();show('desktop',!!desktopCommand(x));
-  const running=active(job)||!!stream,can=canReply();
+  const running=foreground(job)||!!stream,can=canReply();
   show('midMode',resumableEngine());show('running',running);
   show('composer',running&&resumableEngine()||can||localOnly()&&!!(x.key||job));
   show('readonly',!running&&!can);show('settings',!running&&can);
@@ -996,7 +1137,7 @@ function dock(){
   $('strategy').textContent=x.occupied?'桌面占用 · 自动分叉':x.unknown?'状态未知 · 发送前重查':engine==='antigravity'?'Antigravity 续接':engine==='dsh'?'DSH · 工作区可写':engine==='codex'?`Codex · ${$('sandbox').value==='read-only'?'只读':'工作区可写'}`:$('fork').checked?'分叉续接':'原位续接';
   const chosen=engine==='claude'?[$('model').value,$('effort').value]:engine==='antigravity'?[$('mode').value,$('effort').value]:[];
   $('strategy').textContent=[...chosen,$('strategy').textContent].filter(Boolean).join(' · ');
-  $('project').textContent=baseName($('cwd').value);$('progress').textContent=labels[job?.status]||'正在执行';
+  $('project').textContent=baseName($('cwd').value);$('progress').textContent=labels[job?.status]||'正在执行';describeQueue();
   grow();
 }
 const TEXT_CHUNK_LIMIT=16384;
@@ -1020,11 +1161,15 @@ function retain(t,e){
     kept+=size;i--;
   }
   if(i===end){
+    const length=e.text.length;
     e.text=e.text.slice(-262144).replace(/^[\uDC00-\uDFFF]/,'');
+    if(e.type==='text')t.discarded=(t.discarded||0)+length-e.text.length;
     kept=e.text.length;i--;
   }
   // Pending and held receipts still need controls and status updates after trimming.
-  const queued=t.events.slice(0,i).filter(x=>x.type==='user'&&['queue','held'].includes(x.action||x.mode));
+  const dropped=t.events.slice(0,i);
+  const queued=dropped.filter(x=>x.type==='user'&&['queue','held'].includes(x.action||x.mode));
+  t.discarded=dropped.reduce((n,x)=>n+(x.type==='text'?x.text.length:0),t.discarded||0);
   t.events=queued.concat(t.events.slice(i));t.chars=kept;t.trimmed=true;return true;
 }
 async function replay(t,response,rev){
@@ -1055,7 +1200,7 @@ function addTurn(j,prompt,local){
 function watch(j,prompt,local){
   stream?.close();clearTimeout(indexTimer);syncSeq++;cursor='';job={...j};
   if(j.queue_id){
-    for(const prior of turns)for(const ev of prior.events)if(ev.queue_id===j.queue_id)ev.action='started';
+    for(const prior of turns)for(const ev of prior.events)if(ev.queue_id===j.queue_id){ev.action='started';prior.dirty=true}
   }
   const t=addTurn(job,prompt,local);
   if(local){
@@ -1068,7 +1213,7 @@ function watch(j,prompt,local){
 function bindSid(sid){
   if(!sid||current.sid===sid)return;
   // A fork has its own identity. Never send the next question to its original source.
-  current.sid=sid;current.key=historyKey='';current.occupied=false;current.unknown=false;
+  current.sid=sid;current.key=historyKey='';current.occupied=false;current.unknown=false;updateBackgroundJobs([]);
   before=0;pageSeq++;show('earlier',false);$('fork').checked=$('fork').disabled=false;
   remember();dock();scheduleIndex(0);
 }
@@ -1079,25 +1224,38 @@ function scheduleIndex(delay=1800){
     if(rev===version&&current&&!document.hidden)run(syncThread)();
   },delay);
 }
-async function syncThread(){
+function syncThread(jobs,after=false){
   if(!current)return;
-  const rev=version,seq=++syncSeq,previousTitle=current.title;
-  const [data,jobs]=await Promise.all([api('sessions'),api('jobs')]);
+  const rev=version,existing=threadSync;
+  if(existing?.rev===rev&&existing.seq===syncSeq){
+    if(!after)return existing.promise;
+    return existing.promise.catch(()=>{}).then(()=>{if(rev===version)return syncThread()});
+  }
+  const request={rev,seq:++syncSeq};threadSync=request;lastSync=Date.now();
+  request.promise=refreshThread(request,jobs).finally(()=>{if(threadSync===request)threadSync=null});
+  return request.promise;
+}
+async function refreshThread({rev,seq},snapshot){
+  const previousTitle=current.title;
+  const [data,jobs]=await Promise.all([api('sessions'),snapshot||loadJobs()]);
   if(seq!==syncSeq||rev!==version)return;
   const known=job&&jobs.find(j=>j.id===job.id);
   if(known?.sessionArchived)return home('sessions');
-  if(known?.session)bindSid(known.session);
+  if(known?.session&&current.sid!==known.session){bindSid(known.session);updateBackgroundJobs(jobs)}
   const session=data.items.find(x=>historyKey?x.key===historyKey:x.engine===current.engine&&x.sid===current.sid);
   if(session){
     const attached=!historyKey;
     if(current.title!==previousTitle)session.title=current.title;
     current={...current,...session};historyKey=session.key;
-    $('subject').textContent=current.title||'未命名会话';
+    const title=current.title||'未命名会话';if($('subject').textContent!==title)$('subject').textContent=title;
     if(attached&&!$('drawer').open&&current.workdir)$('cwd').value=current.workdir;
-    remember();dock();
+    remember();
+    if(attached||!stream)dock();
   }
   if(historyKey)await page();if(seq!==syncSeq||rev!==version)return;
-  const candidate=jobs.find(x=>active(x)&&sameSession(current,x)) || jobs.find(x=>x.queue_id&&x.parent===job?.id&&!turns.some(t=>t.job.id===x.id));
+  const handoff=jobs.find(x=>x.queue_id&&x.parent===job?.id&&!turns.some(t=>t.job.id===x.id));
+  const running=jobs.find(x=>foreground(x)&&sameSession(current,x));
+  const candidate=canHandoff?handoff||running:running||handoff;
   if(candidate&&candidate.id!==job?.id&&!stream){
     const previous=turns.flatMap(t=>t.events).find(e=>e.queue_id===candidate.queue_id&&e.type==='user');
     watch(candidate,previous?.text||candidate.title,false);return;
@@ -1106,7 +1264,10 @@ async function syncThread(){
   if(job&&!historyKey&&jobSid(job)&&Date.now()/1000-job.started-(job.seconds||0)<120)scheduleIndex(3000);
   else if(historyKey&&turns.at(-1)?.done&&!turns.at(-1).synced&&turns.at(-1).retries++<3)scheduleIndex(2000);
   // Once disk history owns a completed turn, release its retained event stream.
-  turns=turns.filter(t=>!t.synced||t.events.some(e=>e.type==='error'||(e.type==='user'&&e.action==='held')));
+  turns=turns.filter(t=>{
+    if(!t.synced||t.events.some(e=>e.type==='error'||(e.type==='user'&&e.action==='held')))return true;
+    t.node.remove();return false;
+  });
   for(const t of turns)if(t.done&&!t.synced)formatTurn(t);
 }
 function paintEvent(t,e){
@@ -1135,53 +1296,68 @@ function paintEvent(t,e){
 async function formatTurn(t){
   for(const n of [...t.node.querySelectorAll('.streaming')].reverse()){
     if(!n.isConnected)break;
-    n.classList.remove('streaming');gallery(n.closest('article'),n.textContent);
-    if(n.textContent.length>32000)continue;
+    n.classList.remove('streaming');const text=n.textContent;gallery(n.closest('article'),text);
+    if(text.length>32000)continue;
     try{
-      const v=await api('markdown',{text:n.textContent});if(!n.isConnected)break;
+      const v=await api('markdown',{text});if(!n.isConnected)break;
       const follow=nearBottom();n.className='md';markdown(n,v.html);if(follow)bottom();
     }catch{if(n.isConnected)toast('部分回复以纯文本显示')}
   }
 }
 function connect(t){
-  stream?.close();const s=stream=new EventSource(`/api/events?id=${encodeURIComponent(t.job.id)}&after=${cursor||0}`);
-  const streamVersion=version;
-  let scrollFrame=0,ended=false,disconnected,previous;
+  t.flush?.();stream?.close();
+  const s=stream=new EventSource(`/api/events?id=${encodeURIComponent(t.job.id)}&after=${cursor||0}`);
+  const rev=version;
+  let frame=0,batch=[],disconnected,previous;
+  function flush(){
+    if(frame)cancelAnimationFrame(frame);frame=0;
+    if(s!==stream||rev!==version||!batch.length){batch=[];return}
+    const events=batch;batch=[];
+    const follow=nearBottom();let progress='';
+    for(const v of events){
+      if(v.type==='job'){
+        if(active(v.job)&&!foreground(job))continue;
+        job=t.job={...job,...v.job};bindSid(job.session);
+        showJobContext(job);
+
+        progress='';dock();
+      }else if(v.type==='session'){
+        job.session=v.sid;bindSid(v.sid);show('desktop',!!desktopCommand(current));
+      }else if(v.type==='user'||v.type==='queue'){
+        midEvent(t,v);
+      }else if(v.type==='result'){
+        t.live=null;t.boundary=true;
+      }else if(v.text){
+        if(retain(t,v))renderTurn(t,t.floor??-1);else paintEvent(t,v);
+        progress=v.type==='text'?'正在回复…':v.type==='tool'?'正在调用 '+v.text:v.text;
+      }
+    }
+    if(progress&&$('progress').textContent!==progress)$('progress').textContent=progress;
+    if(follow)bottom();
+  }
+  t.flush=flush;
   s.onmessage=ev=>{
     if(s!==stream||Number(ev.lastEventId)<=Number(cursor))return;
-    const v=JSON.parse(ev.data);
-    if(!scrollFrame){
-      const follow=nearBottom();
-      scrollFrame=requestAnimationFrame(()=>{
-        scrollFrame=0;
-        if(follow&&streamVersion===version&&(s===stream||ended&&!stream&&job?.id===t.job.id))bottom();
-      });
-    }
-    if(v.type==='job'){
-      if(active(v.job)&&!active(job)){cursor=ev.lastEventId;return}
-      job=t.job={...job,...v.job};bindSid(job.session);
-      showJobContext(job);dock();
-    }else if(v.type==='session'){
-      job.session=v.sid;bindSid(v.sid);show('desktop',!!desktopCommand(current));
-    }else if(v.type==='user'||v.type==='queue'){
-      midEvent(t,v);
-    }else if(v.type==='result'){
-      t.live=null;t.boundary=true;
-    }else if(v.text){
-      if(retain(t,v))renderTurn(t);else paintEvent(t,v);
-      $('progress').textContent=v.type==='text'?'正在回复…':v.type==='tool'?'正在调用 '+v.text:v.text;
-    }
+    const v=JSON.parse(ev.data),last=batch.at(-1);
+    if(v.type==='text'&&last?.type==='text'&&last.text.length+v.text.length<=TEXT_CHUNK_LIMIT)last.text+=v.text;
+    else batch.push(v);
     cursor=ev.lastEventId;
+    // A hidden tab may suspend animation frames while the stream is still delivering.
+    if(batch.length>=128||v.type==='job'&&!active(v.job))flush();
+    else if(!frame)frame=requestAnimationFrame(flush);
   };
-  s.addEventListener('end',async()=>{
-    clearTimeout(disconnected);s.close();if(s!==stream)return;
-    ended=true;stream=null;t.done=true;t.retries=0;
-    for(const n of t.node.querySelectorAll('.streaming'))gallery(n.closest('article'),n.textContent);
-    const rev=version;
-    try{await syncThread()}catch{if(rev===version){toast('历史同步稍有延迟，已保留本轮回复');scheduleIndex()}}
-    if(rev!==version||job?.id!==t.job.id)return;
-    if(!historyKey)formatTurn(t);
-    dock();remember();
+  s.addEventListener('end',()=>{
+    clearTimeout(disconnected);if(s!==stream)return;
+    flush();s.close();stream=null;t.flush=null;t.done=true;t.retries=0;t.dirty=t.after>=0;
+    if(canBackground){
+      endedJobs.add(t.job.id);
+      if(job.background===true&&!active(job)&&!backgroundTasks.some(x=>x.id===job.id))updateBackgroundJobs([...backgroundTasks,job]);
+    }
+    job.finishing=false;
+    dock();remember();formatTurn(t);
+    syncThread(undefined,true)?.catch(()=>{
+      if(rev===version){toast('历史同步稍有延迟，已保留本轮回复');scheduleIndex()}
+    });
   });
   s.onopen=()=>{clearTimeout(disconnected);if(previous&&stream===s)$('progress').textContent=previous;previous=''};
   s.onerror=()=>{
@@ -1190,13 +1366,24 @@ function connect(t){
       if(stream!==s||s.readyState===EventSource.OPEN)return;
       previous||=$('progress').textContent;$('progress').textContent='连接中断，正在续接…';
       if(s.readyState===EventSource.CLOSED&&!document.hidden)run(async()=>{
-        await api('status');
-        if(stream===s&&!document.hidden)connect(t);
+        await api('status');if(stream===s&&!document.hidden)connect(t);
       })();
     },1000);
   };
 }
-$('stop').onclick=run(async()=>{if(active(job)&&confirm('停止本次任务及其子进程？'))await api('stop',{id:job.id})});
+$('stop').onclick=run(async()=>{
+  if(!foreground(job)||sending)return;
+  const id=job.id,rev=version;
+  const message=canHandoff?'停止当前任务及其子进程？排队消息将按顺序继续发送。':'停止本次任务及其子进程？';
+  if(!confirm(message))return;
+  $('stop').disabled=true;
+  try{
+    const result=await api('stop',canHandoff?{id,continue_queue:true}:{id});
+    if(rev!==version||job?.id!==id)return;
+    if(result.queued)toast(`正在停止，随后接力 ${result.queued} 条消息`);
+    if(!stream)await syncThread();
+  }finally{$('stop').disabled=false}
+});
 
 let retryRecording=null;
 const voiceStyles={structured:'清晰结构',light:'轻度润色',formal:'正式表达',intent:'专为构建',raw:'原文'};
@@ -1476,8 +1663,22 @@ async function suggestCommands(){
 }
 commandMenu.onmousedown=e=>e.preventDefault();
 document.addEventListener('pointerdown',e=>{if(!commandMenu.hidden&&!commandMenu.contains(e.target)&&e.target!==reply)closeCommands()});
+const desktopShortcut=matchMedia('(any-hover: hover) and (any-pointer: fine)');
+const composing=new WeakSet();
+for(const input of [reply,$('prompt')]){
+  input.addEventListener('compositionstart',()=>composing.add(input));
+  input.addEventListener('compositionend',()=>composing.delete(input));
+  input.addEventListener('blur',()=>composing.delete(input));
+  input.addEventListener('keydown',e=>{
+    if(!desktopShortcut.matches||e.key!=='Enter'||!(e.ctrlKey||e.metaKey)||e.altKey||e.shiftKey||e.isComposing||e.keyCode===229||composing.has(input))return;
+    e.preventDefault();if(e.repeat)return;
+    if(input===reply){
+      if(!$('composer').hidden&&!$('go').disabled){closeCommands(true);$('go').click()}
+    }else if($('drawer').open&&!$('submit').disabled&&input.value.trim())$('send').requestSubmit($('submit'));
+  });
+}
 reply.onkeydown=e=>{
-  if(e.isComposing||e.keyCode===229||e.shiftKey||e.ctrlKey||e.metaKey||e.altKey||commandMenu.hidden||commandMenu.classList.contains('leaving'))return;
+  if(e.isComposing||e.keyCode===229||composing.has(reply)||e.shiftKey||e.ctrlKey||e.metaKey||e.altKey||commandMenu.hidden||commandMenu.classList.contains('leaving'))return;
   if(!['ArrowUp','ArrowDown','Escape','Enter','Tab'].includes(e.key))return;
   e.preventDefault();
   if(e.key==='Escape')closeCommands();
@@ -1487,9 +1688,9 @@ reply.onkeydown=e=>{
 function autoConfirm(){return localStorage.hubAutoConfirm==='1'}
 function updateSendHint(){
   const text=reply.value.trim(),remember=autoConfirm();
-  const hint=localOnly()?'只读会话 · 仅可使用本地命令':commandsEnabled&&text.startsWith('/')?'本地命令不计费，CLI 与技能按原路由执行':(active(job)||stream)&&midMode==='interrupt'?'发送即停止当前任务，并确认改派与费用':'';
+  const hint=localOnly()?'只读会话 · 仅可使用本地命令':commandsEnabled&&text.startsWith('/')?'本地命令不计费，CLI 与技能按原路由执行':(foreground(job)||stream)&&midMode==='interrupt'?'发送即停止当前任务，并确认改派与费用':'';
   show('sendOptions',!!text);show('replyConsent',!hint);show('sendHint',!!text&&(!!hint||!remember));
-  $('sendHint').textContent=hint||(remember?'':'点发送即确认本次路由、权限与费用');
+  $('sendHint').textContent=hint||(remember?'':'发送即确认本次路由、权限与费用');
   $('go').setAttribute('aria-label',remember?'发送':'发送并确认本次路由、权限与费用');
 }
 function syncConsent(){
@@ -1505,9 +1706,16 @@ for(const id of ['confirmed','replyConfirm'])$(id).onchange=e=>{
   invalidate();
 };
 window.addEventListener('storage',e=>{if(e.key==='hubAutoConfirm'||e.key===null)invalidate()});
+let replySize={};
+window.addEventListener('resize',()=>{if(current)grow()},{passive:true});
 function grow(){
   const text=reply.value.trim(),slash=commandsEnabled&&text.startsWith('/');
-  updateSendHint();reply.style.height='auto';reply.style.height=reply.scrollHeight+'px';
+  updateSendHint();
+  const width=reply.clientWidth;
+  if(width&&(reply.value!==replySize.value||width!==replySize.width)){
+    reply.style.height='auto';reply.style.height=reply.scrollHeight+'px';
+    replySize={value:reply.value,width:reply.clientWidth};
+  }
   $('go').disabled=!text||sending||!!voice||(localOnly()&&!slash);
 }
 $('reply').oninput=()=>{pending='';grow();suggestCommands()};$('expand').onclick=()=>{show('quick',$('quick').hidden);if(nearBottom())requestAnimationFrame(bottom)};
@@ -1655,7 +1863,7 @@ $('go').onclick=run(async()=>{
   const text=$('reply').value.trim();if(!text||sending||!current||voice)return;
   if(commandsEnabled&&text.startsWith('/')&&await handleCommand(text))return;
   if(localOnly())return;
-  if(active(job)||stream)return sendDuring(text);
+  if(foreground(job)||stream)return sendDuring(text);
   const rev=version;busy(true);
   try{
     const valid=await preflight();if(rev!==version)return;
@@ -1799,7 +2007,7 @@ const inbox=(()=>{
     const allowed=()=>enabled&&!$('app').hidden&&trayEnabled()&&
       (document.hidden||localStorage.hubForegroundNotify==='1'&&!sameThread(x));
     if(!allowed())return;
-    const icon='/icon-192.png?v=15-tianshu',tag='hub-'+x.id;
+    const icon='/icon-192.png?v=17-tianshu',tag='hub-'+x.id;
     const options={body:x.body,tag,icon,badge:icon,data:{id:x.id},renotify:true,
       timestamp:Math.round((x.created_at||Date.now()/1000)*1000),
       requireInteraction:x.severity==='error'||x.category==='attention'};
@@ -2064,7 +2272,7 @@ async function start(){
   }
   await openSaved(saved,sessions.items,jobs);
 }
-let ticking=false;
+let ticking=false,lastResume=0;
 async function tick(){
   if(ticking||$('app').hidden||document.hidden)return;
   ticking=true;
@@ -2075,25 +2283,29 @@ async function tick(){
     if(stream?.readyState===EventSource.CLOSED&&turns.length)connect(turns.at(-1));
     if(deleteDialog.open||deleting||$('inbox').open)return;
     if(!current&&!$('drawer').open&&(tab==='relay'||!$('list').contains(document.activeElement)))await refresh();
-    else if(current&&!stream&&!sending&&!$('drawer').open){
-      const rev=version,jobs=await api('jobs');if(rev!==version||stream||sending)return;
-      if(jobs.some(j=>active(j)&&sameSession(current,j))||(!historyKey&&jobSid(job)))await syncThread();
+    else if(current&&stream){
+      if(backgroundTasks.length||$('backgroundDialog').open)await loadJobs();
+    }else if(current&&!sending&&!$('drawer').open&&!threadSync&&Date.now()-lastSync>1500){
+      const rev=version,jobs=await loadJobs();if(rev!==version||stream||sending)return;
+      if(jobs.some(j=>foreground(j)&&sameSession(current,j))||(!historyKey&&jobSid(job)))await syncThread(jobs);
     }
   }catch{$('stats').textContent='主机连接中断，恢复网络后自动重连'}
   finally{ticking=false}
 }
 setInterval(tick,12000);
 function resume(){
-  if(document.hidden||$('app').hidden||deleteDialog.open||deleting)return;
-  inbox.resume();
+  if(document.hidden||$('app').hidden||deleteDialog.open||deleting||Date.now()-lastResume<600)return;
+  lastResume=Date.now();inbox.resume();
   if($('inbox').open)return;
   if(tab==='studio'&&!current){run(refreshStudio)();return}
   if(tab==='relay'&&!current){run(refreshRelay)();return}
   if(!current||sending||$('drawer').open){tick();return}
-  if(stream&&stream.readyState!==EventSource.OPEN&&turns.length)connect(turns.at(-1));
-  run(syncThread)();
+  if(stream?.readyState===EventSource.CLOSED&&turns.length)connect(turns.at(-1));
+  if(stream?.readyState===EventSource.OPEN&&historyKey){
+    if(backgroundTasks.length||$('backgroundDialog').open)run(loadJobs)();
+  }else if(Date.now()-lastSync>1500)run(syncThread)();
 }
-window.addEventListener('online',resume);document.addEventListener('visibilitychange',resume);
+window.addEventListener('online',resume);window.addEventListener('focus',resume);document.addEventListener('visibilitychange',resume);
 
 if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js',{updateViaCache:'none'}).catch(()=>{});
 api('unlocked').then(r=>r.ok?start():lock()).catch(e=>{lock();$('bad').textContent=e.message});

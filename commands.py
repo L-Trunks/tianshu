@@ -53,8 +53,8 @@ LOCAL = {
     "resume": ("搜索历史会话", ""),
     "new": ("同引擎新建会话", ""),
     "clear": ("新建会话，保留历史", ""),
-    "stop": ("停止本会话任务", ""),
-    "cancel": ("停止本会话任务", ""),
+    "stop": ("停止本会话任务并继续队列", ""),
+    "cancel": ("停止本会话任务并保留队列", ""),
     "delete": ("打开安全归档确认", ""),
 }
 CLI = {
@@ -728,12 +728,13 @@ class Commands:
         if name in ("cost", "usage"):
             return result(cost(row, tasks))
         if name in ("stop", "cancel"):
-            stopped = 0
-            for t in tasks:
-                if t.meta["status"] not in jobs.DONE:
-                    t.stop()
-                    stopped += 1
-            return result("已请求停止当前任务" if stopped else "当前会话没有运行中的任务", "stop")
+            with app.queue.lock:
+                stopped = sum(
+                    bool(t.stop(continue_queue=name == "stop"))
+                    for t in tasks if t.meta["status"] not in jobs.DONE
+                )
+            message = "已请求停止当前任务，安全退出后继续队列" if name == "stop" else "已请求停止当前任务并保留队列"
+            return result(message if stopped else "当前会话没有运行中的任务", "stop")
         if name == "theme":
             if arg not in ("dark", "light", "toggle", ""):
                 raise ValueError("主题支持 dark、light 或 toggle")

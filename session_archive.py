@@ -39,7 +39,7 @@ def busy_sessions(queue):
     for task in queue.tasks.copy().values():
         meta = task.meta
         if meta.get("status") not in jobs.DONE or any(
-            getattr(task, field, None) for field in ("pending", "replacement", "held")
+            getattr(task, field, None) for field in ("pending", "replacement", "held", "background")
         ):
             result.update(
                 (meta.get("engine"), meta[field])

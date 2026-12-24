@@ -123,10 +123,64 @@ class ServerCase(Sandbox):
 
 
 class Server(ServerCase):
+    def test_stop_flags_require_booleans_and_advertise_capabilities(self):
+        import jobs
+        from uuid import uuid4
+
+        self.login()
+        capabilities = self.call("status")[2]["capabilities"]
+        self.assertTrue({"background-jobs", "queue-handoff"}.issubset(capabilities))
+        rid = uuid4().hex
+        task = jobs.Task(self.data, dict(id=rid, engine="claude", cwd=str(self.root), started=1))
+        task.status("running")
+        self.app.queue.tasks[rid] = task
+        self.assertIs(self.call("jobs")[2][0]["background"], False)
+        for fields in (dict(background="true"), dict(continue_queue=1), dict(background=True, continue_queue=True)):
+            self.assertEqual(self.call("stop", dict(id=rid, **fields))[0], 400)
+        self.assertEqual(self.call("stop", dict(id=rid, background=True))[0], 400)
+        self.assertFalse(task.cancelled)
+        self.assertEqual(self.call("stop", dict(id=rid, continue_queue=True))[2], {"ok": True})
+        self.assertTrue(task.cancelled)
+        self.assertTrue(task.continue_queue)
+
+    def test_sse_ends_and_background_stop_keeps_the_result(self):
+        import sys
+        import time
+        import jobs
+        from uuid import uuid4
+
+        self.login()
+        job_id, sid = uuid4().hex, str(uuid4())
+        queue = self.app.queue
+        task = jobs.Task(self.data, dict(id=job_id, engine="codex", cwd=str(self.root), started=time.time()))
+        script = """import json, sys, time
+sys.stdin.read()
+print(json.dumps(dict(type='thread.started', thread_id=sys.argv[1])))
+print(json.dumps(dict(type='turn.completed', usage=dict(output_tokens=9))))
+time.sleep(30)
+"""
+        queue._launch(task, [sys.executable, "-I", "-B", "-u", "-c", script, sid], "fixture")
+        try:
+            status, _, body = self.call("events?id=" + job_id)
+            self.assertEqual(status, 200)
+            self.assertIn(b'"status":"succeeded"', body)
+            self.assertIn(b"event: end", body)
+            self.assertIs(self.call("jobs")[2][0]["background"], True)
+            self.assertEqual(self.call("stop", dict(id=job_id, background=True))[2], {"ok": True})
+            deadline = time.monotonic() + 4
+            while self.call("jobs")[2][0]["background"] and time.monotonic() < deadline:
+                time.sleep(.02)
+            row = self.call("jobs")[2][0]
+            self.assertEqual((row["status"], row["tokens"], row["background"]), ("succeeded", 9, False))
+        finally:
+            task.stop()
+            task.stop(background=True)
+            self.assertTrue(task.finished.wait(4))
+
     def test_confirmation_assets_match_advertised_version(self):
         self.login()
         version = self.call("status")[2]["version"]
-        self.assertEqual(version, "15-tianshu")
+        self.assertEqual(version, "17-tianshu")
         with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=4)) as conn:
             for route in ("/", "/app.js", "/sw.js", "/manifest.webmanifest"):
                 conn.request("GET", route)

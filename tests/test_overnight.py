@@ -6,7 +6,7 @@ import threading
 import time
 import tracemalloc
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from sandbox import Sandbox
@@ -30,154 +30,219 @@ class OvernightTests(Sandbox):
     def fixture(self, code, *args):
         return [sys.executable, "-I", "-B", "-u", "-c", code, *args]
 
-    def test_guard_keeps_stdin_open_after_twelve_hours_on_first_and_later_turns(self):
-        for engine in ("claude", "antigravity"):
-            for results in (0, 1):
-                with self.subTest(engine=engine, results=results):
-                    task = self.task(engine)
-                    task.tree = Mock()
-                    task.tree.exited.return_value = False
-                    task.last_output = 0
-                    task.sent, task.results = results + 1, results
-                    task.accepting = True
-                    def finish_after_two_ticks(*_):
-                        ticks.append(None)
-                        if len(ticks) == 3:
-                            task.finished.set()
-                        return task.finished.is_set()
+    def test_result_releases_queue_while_leader_and_descendant_keep_stdout_open(self):
+        queue = jobs.Queue(self.data, None)
+        sid = str(uuid4())
+        first_id, next_id = uuid4().hex, uuid4().hex
+        started, release, descendant, write_after, wrote = (
+            self.data / name for name in ("started", "release", "descendant", "write-after", "wrote")
+        )
+        code = """import json, pathlib, subprocess, sys, time
+sid, started, release, descendant, write_after, wrote = sys.argv[1:]
+text = json.loads(sys.stdin.buffer.readline())['message']['content']
+print(json.dumps(dict(type='system', subtype='init', session_id=sid)))
+if text == 'first':
+    subprocess.Popen([sys.executable, '-I', '-B', '-c', '''
+from pathlib import Path
+import os, sys, time
+Path(sys.argv[1]).touch()
+while not Path(sys.argv[2]).exists():
+    time.sleep(.02)
+for _ in range(8):
+    os.write(1, b'x' * 65536)
+Path(sys.argv[3]).touch()
+time.sleep(30)
+''', descendant, write_after, wrote])
+    pathlib.Path(started).touch()
+    while not pathlib.Path(release).exists():
+        time.sleep(.02)
+print(json.dumps(dict(type='result', subtype='success', session_id=sid, result=text)))
+if text == 'first':
+    time.sleep(30)
+"""
+        spawn = jobs.Task.spawn
 
-                    ticks = []
-                    with patch.object(task.finished, "wait", side_effect=finish_after_two_ticks), patch.object(
-                        jobs.time, "monotonic", return_value=12 * 3600
-                    ):
-                        task.guard()
-                    self.assertTrue(task.accepting)
-                    self.assertTrue(task.pipe.empty())
-                    task.tree.terminate.assert_not_called()
+        def headless_agent():
+            return [dict(sessionId=sid, kind="interactive", status="busy", pid=queue.tasks[first_id].proc.pid)]
 
-    def test_closing_guard_logs_once_and_keeps_monitoring_leader(self):
-        task = self.task()
-        task.tree = Mock()
-        task.tree.exited.side_effect = [False, False, True]
-        task.accepting = True
-        task.sent = 1
-        task.result({"ok": True})
-        self.assertFalse(task.accepting)
-        terminated = []
-        task.tree.terminate.side_effect = lambda: terminated.append(task.tree.exited.call_count)
-        with patch.object(task.finished, "wait", return_value=False), patch.object(
-            jobs.time, "monotonic", return_value=task.closing + 120
-        ):
-            with self.assertLogs(level="INFO") as log:
-                task.guard()
-        self.assertEqual(terminated, [3])
-        self.assertEqual(len(log.output), 1)
-        self.assertIn(task.meta["id"], log.output[0])
-        self.assertEqual(task.failure, "")
-
-    def mock_process(self, task, stdout):
-        proc = Mock(returncode=None)
-        proc.stdout = stdout
-        proc.stdin = io.BytesIO()
-        tree = Mock(job=object(), proc=proc)
-        tree.exited.return_value = False
-
-        def spawn(*args):
-            task.proc, task.tree = proc, tree
-            return proc
-
-        return proc, tree, patch.object(task, "spawn", side_effect=spawn)
-
-    def test_stdout_eof_timeout_keeps_task_stoppable_until_real_exit(self):
-        for stop in (False, True):
-            with self.subTest(stop=stop):
-                task = self.task()
-                proc, tree, spawn = self.mock_process(
-                    task, io.BytesIO(b'{"type":"result","result":"done"}\n')
-                )
-                waiting, released = threading.Event(), threading.Event()
-
-                def wait(timeout=None):
-                    if timeout == 60:
-                        raise subprocess.TimeoutExpired("fixture", timeout)
-                    if timeout is not None:
-                        raise subprocess.TimeoutExpired("fixture repeated wait", timeout)
-                    waiting.set()
-                    if not released.wait(3):
-                        raise AssertionError("fixture did not release wait")
-                    proc.returncode = 1 if stop else 0
-                    return proc.returncode
-
-                proc.wait.side_effect = wait
-                tree.terminate.side_effect = released.set
-                with spawn, patch.object(task, "guard"), patch.object(task.process_exited, "wait", return_value=True):
-                    runner = threading.Thread(target=task.run, args=(["fixture"], "input"), daemon=True)
-                    runner.start()
-                    try:
-                        self.assertTrue(waiting.wait(2))
-                        self.assertEqual(task.meta["status"], "running")
-                        tree.terminate.assert_not_called()
-                        tree.close.assert_not_called()
-                        if stop:
-                            task.stop()
-                        else:
-                            released.set()
-                        self.assertTrue(task.finished.wait(2))
-                    finally:
-                        released.set()
-                        runner.join(4)
-                self.assertEqual(proc.wait.call_args_list, [call(timeout=60), call()])
-                tree.close.assert_called_once_with()
-                self.assertEqual(task.meta["status"], "stopped" if stop else "succeeded")
-
-    def test_posix_group_cleanup_precedes_leader_reap_even_after_eof_grace(self):
-        task = self.task()
-        proc, tree, spawn = self.mock_process(task, io.BytesIO(b'{"type":"result"}\n'))
-        tree.job = None
-        grace_elapsed, leader_exited = threading.Event(), threading.Event()
-        tree.exited.side_effect = leader_exited.is_set
-        actual_wait = task.process_exited.wait
-
-        def wait_for_guard(timeout=None):
-            if timeout == 60:
-                grace_elapsed.set()
-                return False
-            return actual_wait(timeout)
-
-        def reap():
-            tree.terminate.assert_called_once_with()
-            proc.returncode = 0
-            return 0
-
-        proc.wait.side_effect = reap
-        with spawn, patch.object(task.process_exited, "wait", side_effect=wait_for_guard):
-            runner = threading.Thread(target=task.run, args=(["fixture"], "input"), daemon=True)
-            runner.start()
+        with patch.object(jobs.Task, "spawn", lambda task, cmd, env: spawn(
+            task, self.fixture(code, sid, *map(str, (started, release, descendant, write_after, wrote))), env
+        )), patch.object(jobs, "agents", side_effect=headless_agent):
+            queue.submit(dict(request=first_id, engine="claude", cwd=str(self.root),
+                              prompt="first", confirmed=True), "fixture")
+            first = queue.tasks[first_id]
             try:
-                self.assertTrue(grace_elapsed.wait(2))
-                proc.wait.assert_not_called()
-                tree.terminate.assert_not_called()
-                leader_exited.set()
-                self.assertTrue(task.finished.wait(2))
+                deadline = time.monotonic() + 4
+                while not started.exists() and time.monotonic() < deadline:
+                    time.sleep(.02)
+                self.assertTrue(started.exists())
+                queue.message(dict(id=first_id, mode="queue", request=next_id, text="next"), "fixture")
+                release.touch()
+                self.assertTrue(first.finished.wait(4), "terminal result left the queue waiting for CLI exit")
+                self.assertEqual(first.meta["status"], "succeeded")
+                self.assertTrue(descendant.exists())
+                self.assertTrue(next(row for row in queue.snapshot() if row["id"] == first_id)["background"])
+                following = queue.tasks[next_id]
+                self.assertTrue(following.finished.wait(4))
+                self.assertEqual((following.meta["status"], following.meta["code"]), ("succeeded", 0))
+                desktop = dict(headless_agent()[0], pid=first.proc.pid + 1)
+                self.assertTrue(queue.claude_occupied(sid, [*headless_agent(), desktop]))
+                write_after.touch()
+                deadline = time.monotonic() + 4
+                while not wrote.exists() and time.monotonic() < deadline:
+                    time.sleep(.02)
+                self.assertTrue(wrote.exists(), "background descendant could not finish writing to stdout")
+                self.assertNotIn("x" * 100, first.file.read_text("utf-8"))
+                queue.stop(first_id, background=True)
+                self.assertEqual(first.meta["status"], "succeeded")
             finally:
-                leader_exited.set()
-                runner.join(4)
-        proc.wait.assert_called_once_with()
-        self.assertEqual(task.meta["status"], "succeeded")
+                for task in list(queue.tasks.values()):
+                    task.stop()
+                    if task.tree:
+                        task.tree.terminate()
+                    self.assertTrue(task.finished.wait(5))
 
-    def test_exception_cleanup_wait_timeout_still_reaps_and_finishes(self):
+    def test_claude_early_result_followed_by_main_turn_activity(self):
         task = self.task()
-        stdout = Mock()
-        stdout.__enter__ = Mock(side_effect=OSError("closed"))
-        stdout.__exit__ = Mock()
-        proc, tree, spawn = self.mock_process(task, stdout)
-        proc.wait.side_effect = [subprocess.TimeoutExpired("fixture", 5), 1]
-        with spawn, patch.object(task, "guard"), self.assertLogs(level="WARNING"):
-            task.run(["fixture"], "input")
-        self.assertTrue(task.finished.is_set())
+        sid = str(uuid4())
+        code = """import json, sys, time
+sid = sys.argv[1]
+sys.stdin.buffer.readline()
+def emit(**row):
+    print(json.dumps(dict(session_id=sid, **row)))
+emit(type='system', subtype='init')
+emit(type='result', subtype='success', num_turns=0, result='')
+time.sleep(2.1)
+emit(type='result', subtype='success', result='early')
+time.sleep(1.1)
+emit(type='assistant', message=dict(content=[dict(type='text', text='continuing'),
+                                         dict(type='tool_use', name='fixture', id='tool')], stop_reason='tool_use'))
+emit(type='result', subtype='success', result='tool lookalike')
+time.sleep(2.0)
+emit(type='user', message=dict(content=[dict(type='tool_result', tool_use_id='tool')]))
+emit(type='assistant', message=dict(content=[dict(type='text', text='ready')], stop_reason='end_turn'))
+emit(type='result', subtype='success', parent_tool_use_id='subagent', result='nested')
+emit(type='result', subtype='success', result='final', usage=dict(output_tokens=42))
+time.sleep(30)
+"""
+        runner = threading.Thread(target=task.run, args=(self.fixture(code, sid), "test"), daemon=True)
+        runner.start()
+        try:
+            self.assertTrue(task.finished.wait(9))
+            self.assertEqual((task.meta["status"], task.meta["results"], task.meta["tokens"]),
+                             ("succeeded", 1, 42))
+            log = task.file.read_text("utf-8")
+            self.assertIn("continuing", log)
+            self.assertNotIn("nested", log)
+            self.assertNotIn("tool lookalike", log)
+        finally:
+            task.stop()
+            if task.tree:
+                task.tree.terminate()
+            runner.join(5)
+
+    def test_stdout_eof_without_result_keeps_task_stoppable(self):
+        task = self.task()
+        closed = self.data / "stdout-closed"
+        code = """import os, pathlib, sys, time
+sys.stdin.buffer.readline()
+os.close(1)
+os.close(2)
+pathlib.Path(sys.argv[1]).touch()
+time.sleep(30)
+"""
+        runner = threading.Thread(target=task.run, args=(self.fixture(code, str(closed)), "test"), daemon=True)
+        runner.start()
+        try:
+            deadline = time.monotonic() + 4
+            while not closed.exists() and time.monotonic() < deadline:
+                time.sleep(.02)
+            self.assertTrue(closed.exists())
+            self.assertFalse(task.finished.wait(.4))
+            task.stop()
+            self.assertTrue(task.finished.wait(4))
+            self.assertEqual(task.meta["status"], "stopped")
+            self.assertIsNone(task.tree)
+        finally:
+            task.stop()
+            runner.join(5)
+
+    def test_empty_receipt_only_completes_a_slash_command_on_clean_exit(self):
+        code = """import json, sys
+sys.stdin.buffer.readline()
+print(json.dumps(dict(type='result', subtype='success', num_turns=0, result='', session_id=sys.argv[1])))
+"""
+        for prompt, expected in (("/compact", "succeeded"), ("fixture", "failed")):
+            with self.subTest(prompt=prompt):
+                task = self.task()
+                task.run(self.fixture(code, str(uuid4())), prompt)
+                self.assertEqual((task.meta["status"], task.meta["code"]), (expected, 0))
+
+    def test_quick_nonzero_exit_after_terminal_result_is_preserved(self):
+        task = self.task("codex")
+        code = """import sys
+sys.stdin.buffer.read()
+print('{"type":"turn.completed","usage":{"output_tokens":7}}')
+sys.exit(23)
+"""
+        task.run(self.fixture(code), "test")
+        self.assertEqual((task.meta["status"], task.meta["code"], task.meta["background"]),
+                         ("failed", 23, False))
+
+    def test_pipe_read_error_cleans_up_the_owned_process(self):
+        task = self.task()
+        with patch.object(jobs._CliOutput, "readinto", side_effect=OSError("fixture pipe error")):
+            task.run(self.fixture("import time; time.sleep(30)"), "test")
         self.assertEqual(task.meta["status"], "failed")
-        self.assertEqual(proc.wait.call_args_list, [call(timeout=5), call()])
-        tree.close.assert_called_once_with()
+        self.assertIsNotNone(task.proc.returncode)
+        self.assertIsNone(task.tree)
+
+    def test_claude_early_result_cannot_complete_injected_turn(self):
+        task = self.task()
+        waiting, release = self.data / "first-result", self.data / "real-second-result"
+        code = """import json, pathlib, sys, time
+sid, waiting, release = sys.argv[1:]
+initial, injected = [json.loads(sys.stdin.buffer.readline()) for _ in range(2)]
+assert injected['message']['content'] == 'second'
+for row in (initial, injected):
+    print(json.dumps(dict(row, isReplay=True)))
+def emit(**row):
+    print(json.dumps(dict(session_id=sid, **row)))
+emit(type='result', subtype='success', result='premature')
+time.sleep(1.1)
+emit(type='assistant', message=dict(content=[dict(type='text', text='first')], stop_reason='end_turn'))
+emit(type='result', subtype='success', result='first', usage=dict(output_tokens=11))
+pathlib.Path(waiting).touch()
+while not pathlib.Path(release).exists():
+    time.sleep(.02)
+emit(type='assistant', message=dict(content=[dict(type='text', text='second')], stop_reason='end_turn'))
+emit(type='result', subtype='success', result='second', usage=dict(output_tokens=7))
+assert sys.stdin.buffer.read() == b''
+"""
+        runner = threading.Thread(
+            target=task.run, args=(self.fixture(code, str(uuid4()), str(waiting), str(release)), "first"), daemon=True
+        )
+        runner.start()
+        try:
+            deadline = time.monotonic() + 4
+            while not task.accepting and time.monotonic() < deadline:
+                time.sleep(.02)
+            self.assertTrue(task.input("second"))
+            deadline = time.monotonic() + 4
+            while not waiting.exists() and time.monotonic() < deadline:
+                time.sleep(.02)
+            self.assertTrue(waiting.exists())
+            self.assertFalse(task.finished.wait(2.1))
+            release.touch()
+            self.assertTrue(task.finished.wait(4))
+            self.assertEqual((task.meta["status"], task.meta["results"], task.meta["tokens"], task.meta["code"]),
+                             ("succeeded", 2, 18, 0))
+            self.assertNotIn("premature", task.file.read_text("utf-8"))
+        finally:
+            task.stop()
+            if task.tree:
+                task.tree.terminate()
+            runner.join(5)
 
     def test_claude_replays_unique_input_uuids_and_finishes_merged_or_separate_turns(self):
         self.assertIn("--replay-user-messages", jobs.command("claude", {}, "", []))
@@ -315,6 +380,74 @@ print(json.dumps(dict(type='result', result=result, session_id=sys.argv[1], usag
                 queue.message(dict(id=task.meta["id"], mode="inject", request=rid, text="hold"), "fixture")
         self.assertTrue(task.pipe.empty())
         self.assertNotIn(rid, queue.requests)
+
+    def test_stop_can_continue_queue_and_foreground_occupancy_holds_it(self):
+        for decision in ("continue", "default", "occupied"):
+            with self.subTest(decision=decision):
+                self.check_stop_queue(decision)
+
+    def check_stop_queue(self, decision):
+        base = self.data / uuid4().hex
+        queue = jobs.Queue(base, None)
+        sid = str(uuid4())
+        first_id, next_id, injected_id = (uuid4().hex for _ in range(3))
+        received = self.root / uuid4().hex
+        code = """import json, pathlib, sys, time
+sid, received = sys.argv[1:]
+message = json.loads(sys.stdin.buffer.readline())['message']['content']
+print(json.dumps(dict(type='system', session_id=sid)))
+if message == 'first':
+    injected = json.loads(sys.stdin.buffer.readline())['message']['content']
+    pathlib.Path(received).write_text(injected, encoding='utf-8')
+    time.sleep(30)
+else:
+    assert message == 'queued'
+    print(json.dumps(dict(type='result', subtype='success', session_id=sid, result=message)))
+"""
+        spawn = jobs.Task.spawn
+        agents = [dict(sessionId=sid, status="active", kind="interactive")] if decision == "occupied" else []
+        with patch.object(jobs.Task, "spawn", lambda task, cmd, env: spawn(
+            task, self.fixture(code, sid, str(received)), env
+        )), patch.object(jobs, "agents", return_value=agents):
+            queue.submit(dict(request=first_id, engine="claude", cwd=str(self.root),
+                              prompt="first", confirmed=True), "fixture")
+            first = queue.tasks[first_id]
+            try:
+                deadline = time.monotonic() + 4
+                while not first.meta.get("session") and time.monotonic() < deadline:
+                    time.sleep(.02)
+                self.assertEqual(first.meta.get("session"), sid)
+                injected = queue.message(dict(id=first_id, mode="inject", request=injected_id, text="injected"), "fixture")
+                self.assertEqual(injected["mode"], "inject")
+                deadline = time.monotonic() + 4
+                while not received.exists() and time.monotonic() < deadline:
+                    time.sleep(.02)
+                self.assertEqual(received.read_text("utf-8"), "injected")
+                queue.message(dict(id=first_id, mode="queue", request=next_id, text="queued"), "fixture")
+                queue.stop(first_id, continue_queue=decision != "default")
+                self.assertTrue(first.finished.wait(4))
+                self.assertEqual(first.meta["status"], "stopped")
+                self.assertIsNone(first.tree)
+                self.assertNotIn(injected_id, queue.tasks)
+                if decision == "default":
+                    self.assertNotIn(next_id, queue.tasks)
+                    held = first.held
+                else:
+                    child = queue.tasks[next_id]
+                    self.assertTrue(child.finished.wait(4))
+                    self.assertEqual(child.meta["status"], "failed" if agents else "succeeded")
+                    if agents:
+                        self.assertIsNone(child.proc)
+                    held = child.held
+                self.assertEqual([item["queue_id"] for item in held], [] if decision == "continue" else [next_id])
+                recovered = jobs.Queue(base, None)
+                self.assertEqual([item["queue_id"] for row in recovered.snapshot() for item in row["held"]],
+                                 [] if decision == "continue" else [next_id])
+            finally:
+                for task in list(queue.tasks.values()):
+                    task.stop()
+                    task.stop(background=True)
+                    self.assertTrue(task.finished.wait(5))
 
     def test_interrupt_reaps_old_process_before_starting_replacement(self):
         queue = jobs.Queue(self.data, None)

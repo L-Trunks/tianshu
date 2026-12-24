@@ -403,7 +403,7 @@ for value in [dict(type='session', sessionId=sys.argv[1]),
             finally:
                 task.stop()
 
-    def test_exited_leader_releases_descendant_holding_the_output_pipe(self):
+    def test_exited_leader_retains_descendant_holding_the_output_pipe(self):
         self.install("aider")
         queue = jobs.Queue(self.data, self.lib)
         spawn = jobs.Task.spawn
@@ -423,7 +423,13 @@ for value in [dict(type='session', sessionId=sys.argv[1]),
                 env,
             ),
         ):
-            self.run_request(queue, self.request("aider"))
+            task = self.run_request(queue, self.request("aider"))
+            try:
+                self.assertEqual((task.meta["status"], task.meta["code"]), ("succeeded", 0))
+                self.assertTrue(task.background)
+                queue.stop(task.meta["id"], background=True)
+            finally:
+                task.stop(background=True)
 
     def test_stop_terminates_descendants_and_marks_task_stopped(self):
         self.install("aider")

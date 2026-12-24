@@ -20,7 +20,7 @@ import polish
 import session_archive
 import engines
 
-VERSION = "15-tianshu"
+VERSION = "17-tianshu"
 LOCAL_API = {"/api/notifications/emit", "/api/relay/file", "/api/relay/text"}
 WEB = Path(__file__).resolve().parent / "web"
 LIFE = 2592000
@@ -165,7 +165,9 @@ class App:
             time.sleep(6 if engine == "claude" else 10)
 
     def sessions(self, include_empty=False):
-        live = {a["sessionId"]: a for a in self.agents or [] if jobs.occupied(a["sessionId"], [a])}
+        agents = self.queue.external_agents(self.agents)
+        live = {a["sessionId"]: a for a in agents or [] if jobs.occupied(a["sessionId"], [a])}
+        workdirs = {}
         items = []
         blocked = session_archive.busy_sessions(self.queue)
         hidden = 0
@@ -173,6 +175,8 @@ class App:
             if not include_empty and not x.get("indexOnly") and not x["count"]:
                 hidden += 1
                 continue
+            if x["cwd"] not in workdirs:
+                workdirs[x["cwd"]] = jobs.default_dir(x["cwd"])
             a = live.get(x["sid"], {}) if x["engine"] == "claude" else {}
             if x["engine"] == "antigravity":
                 state = self.agy.get(x["sid"], {}).get("state")
@@ -181,7 +185,7 @@ class App:
             items.append(
                 {
                     **x,
-                    "workdir": jobs.default_dir(x["cwd"]),
+                    "workdir": workdirs[x["cwd"]],
                     "commandSettings": self.commands.options.get(f"{x['engine']}:{x['sid']}", {}),
                     "resumable": not x.get("indexOnly")
                     and not x.get("resumeBlocked")
@@ -466,7 +470,6 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply({"ok": True}, cookie="hub=; Max-Age=0" + suffix)
         if not app.valid(self.headers.get("Cookie", ""), host):
             return self.error(401, "请先解锁")
-        tasks = app.queue.tasks.copy()
         if post:
             if path in ("/api/jobs", "/api/jobs/message"):
                 commands.guard_dispatch(d.get("prompt" if path == "/api/jobs" else "text"))
@@ -497,12 +500,21 @@ class Handler(BaseHTTPRequestHandler):
                     )
                     raise
             if path == "/api/stop":
-                t = tasks[d["id"]]
+                if "background" in d and (self.headers.get_all("Sec-Fetch-Site") != ["same-origin"]
+                                           or self.headers.get_all("Origin") != [origin]):
+                    return self.error(403, "请从同源页面操作")
+                flags = {key: d.get(key, False) for key in ("continue_queue", "background")}
+                if set(d) - {"id", *flags} or not isinstance(d.get("id"), str) or any(
+                    type(value) is not bool for value in flags.values()
+                ):
+                    raise ValueError("停止参数不正确")
+                if d["id"] not in app.queue.tasks:
+                    raise ValueError("任务不存在")
                 jobs.append(
                     app.base / "audit.jsonl",
-                    dict(at=time.time(), peer=peer, id=d["id"], status="stop-request"),
+                    dict(at=time.time(), peer=peer, id=d["id"], status="stop-request", **flags),
                 )
-                t.stop()
+                app.queue.stop(d["id"], **flags)
                 return self.reply({"ok": True})
             if path == "/api/markdown":
                 return self.reply({"html": MD.render(d["text"][:40000])})
@@ -528,6 +540,8 @@ class Handler(BaseHTTPRequestHandler):
                             "polish",
                             "session-delete",
                             "commands",
+                            "background-jobs",
+                            "queue-handoff",
                         ],
                         "memory_warn": stats.get("ram", 0) >= 90,
                         "running": app.queue.running(),
@@ -551,7 +565,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(sorted(rows, key=lambda v: -v["started"]))
             if path == "/api/events":
                 return self.stream(
-                    tasks[q["id"][0]], int(self.headers.get("Last-Event-ID") or q.get("after", ["0"])[0])
+                    app.queue.tasks[q["id"][0]], int(self.headers.get("Last-Event-ID") or q.get("after", ["0"])[0])
                 )
             if path == "/api/history":
                 x, f = app.lib.get(q["key"][0])

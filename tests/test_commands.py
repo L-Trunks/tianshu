@@ -5,7 +5,7 @@ import time
 import unittest
 from contextlib import closing
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 from uuid import uuid4
 
 import zstandard
@@ -451,7 +451,8 @@ class CommandTests(ServerCase):
             )
         for name in ("stop", "cancel"):
             self.assertEqual(self.command("/" + name)["action"], "stop")
-        self.assertEqual(self.app.queue.tasks["claude"].stop.call_count, 2)
+        self.assertEqual(self.app.queue.tasks["claude"].stop.call_args_list,
+                         [call(continue_queue=True), call(continue_queue=False)])
         self.app.queue.tasks["codex"].stop.assert_not_called()
 
     def test_export_to_relay(self):
